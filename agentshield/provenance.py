@@ -22,10 +22,10 @@ session binding, all covered by the HMAC:
     v1.<source>.<session>.<nonce>.<exp>.<sig>
 
 `resolve` fails closed on replayed, expired, forged, or session-mismatched
-tokens (UNTRUSTED with an inspectable reason via `resolve_detail`). Seen
-nonces live in an in-memory `ReplayCache` (pruned periodically, size-bounded);
-the cache is a small interface so a Redis backend can replace it for
-multi-process deployments — see THREAT_MODEL.md for the residual.
+tokens (UNTRUSTED with an inspectable reason via `resolve_detail`). Library
+use defaults to an in-memory `ReplayCache`; the HTTP gateway installs a
+`SharedReplayCache` (SQLite file or Redis, see shared_state.py) at startup,
+so a nonce stays spent across restarts, workers and replicas (M31).
 
 Everything defaults to UNTRUSTED (fail-closed). If no secret is configured,
 the gateway runs in an explicit, loudly-flagged *insecure dev mode* where
@@ -113,6 +113,33 @@ class ReplayCache:
 
     def clear(self) -> None:
         raise NotImplementedError
+
+    def claim(self, nonce: str, expires_at: float) -> bool:
+        """Mark the nonce used; False if it already was (a replay)."""
+        if self.seen(nonce):
+            return False
+        self.add(nonce, expires_at)
+        return True
+
+
+class SharedReplayCache(ReplayCache):
+    """Replay cache on the shared state store (M31): survives restarts and
+    is common to every worker / replica; the claim is atomic."""
+
+    def __init__(self, state) -> None:
+        self._state = state
+
+    def seen(self, nonce: str) -> bool:
+        return self._state.nonce_seen(nonce)
+
+    def add(self, nonce: str, expires_at: float) -> None:
+        self._state.claim_nonce(nonce, expires_at)
+
+    def claim(self, nonce: str, expires_at: float) -> bool:
+        return self._state.claim_nonce(nonce, expires_at)
+
+    def clear(self) -> None:
+        self._state.clear()
 
 
 class InMemoryReplayCache(ReplayCache):
@@ -304,15 +331,11 @@ def resolve_detail(
         return TrustLevel.UNTRUSTED, "token bound to a different session"
 
     try:
-        replayed = _replay_cache.seen(nonce)
+        fresh = _replay_cache.claim(nonce, float(exp))
     except Exception:
         return TrustLevel.UNTRUSTED, "replay store unavailable (fail closed)"
-    if replayed:
+    if not fresh:
         return TrustLevel.UNTRUSTED, "provenance token replay detected (nonce already used)"
-    try:
-        _replay_cache.add(nonce, float(exp))
-    except Exception:
-        return TrustLevel.UNTRUSTED, "replay store unavailable (fail closed)"
     return asserted, "valid single-use provenance token"
 
 

@@ -56,7 +56,7 @@ function storePath(): string {
 
 function load(): StoreShape {
   try {
-    const parsed = JSON.parse(readFileSync(storePath(), "utf8")) as Partial<StoreShape>;
+    const parsed = JSON.parse(readFileSync(/*turbopackIgnore: true*/ storePath(), "utf8")) as Partial<StoreShape>;
     return { sessions: parsed.sessions || {}, failures: parsed.failures || {} };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { sessions: {}, failures: {} };
@@ -67,10 +67,10 @@ function load(): StoreShape {
 
 function save(store: StoreShape): void {
   const path = storePath();
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  mkdirSync(/*turbopackIgnore: true*/ dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(store), { mode: 0o600 });
-  renameSync(tmp, path);
+  writeFileSync(/*turbopackIgnore: true*/ tmp, JSON.stringify(store), { mode: 0o600 });
+  renameSync(/*turbopackIgnore: true*/ tmp, path);
 }
 
 function hashToken(token: string): string {

@@ -29,10 +29,17 @@ import re
 import os
 import threading
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from ..models import EnforcementResult
+
+try:  # POSIX: cross-process lock so --workers / replicas on one volume share a chain
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    # shortcut: thread lock only on Windows; run one gateway process there.
+    fcntl = None
 
 _REDACTED = "«redacted»"
 
@@ -274,23 +281,48 @@ class AuditLog(AuditSink):
             self.path.name.removesuffix(".jsonl") + ".approvals.jsonl")
         self.redact_keys, self._normalized_redact = _normalize_redact_keys(
             redact_keys)
-        self._lock = threading.Lock()  # safe under the async gateway's threadpool
+        # Re-entrant: approval consumption holds it across read + append.
+        self._lock = threading.RLock()
+        self._lock_depth = 0
+        self._lock_fh = None
         self._max_bytes = _env_int(AUDIT_MAX_BYTES_ENV, _DEFAULT_AUDIT_MAX_BYTES)
-        self._last: tuple[int, str] | None = None  # (seq, hash) of newest line
+
+    @contextmanager
+    def locked(self):
+        """Exclusive across threads AND processes (uvicorn --workers, or
+        replicas sharing one volume): flock on a sibling .lock file."""
+        with self._lock:
+            if self._lock_depth == 0 and fcntl is not None:
+                fh = open(self.path.with_name(self.path.name + ".lock"), "a")
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX)
+                except OSError:
+                    fh.close()
+                    raise
+                self._lock_fh = fh
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+                if self._lock_depth == 0 and self._lock_fh is not None:
+                    fh, self._lock_fh = self._lock_fh, None
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+                    fh.close()
 
     # --- writing ----------------------------------------------------------
     def _chain_head(self) -> tuple[int, str]:
-        if self._last is None:
-            seq, prev = 0, ""
-            if self.path.exists():
-                for line in reversed(_read_last_lines(self.path, 1)):
+        """(seq, hash) of the newest line ON DISK (another process may have
+        written since); after rotation the chain continues from file .1."""
+        for path in (self.path, self.path.with_name(f"{self.path.name}.1")):
+            if path.exists() and path.stat().st_size:
+                for line in reversed(_read_last_lines(path, 1)):
                     try:
                         last = json.loads(line)
-                        seq, prev = int(last.get("seq", 0)), str(last.get("hash", ""))
+                        return int(last.get("seq", 0)), str(last.get("hash", ""))
                     except (ValueError, TypeError, AttributeError):
-                        pass
-            self._last = (seq, prev)
-        return self._last
+                        return 0, ""
+        return 0, ""
 
     def _rotate_if_needed(self) -> None:
         if not self._max_bytes or not self.path.exists():
@@ -302,11 +334,11 @@ class AuditLog(AuditSink):
             if src.exists():
                 os.replace(src, self.path.with_name(f"{self.path.name}.{i + 1}"))
         os.replace(self.path, self.path.with_name(f"{self.path.name}.1"))
-        # The chain continues across rotation (seq/hash kept in memory).
+        # The chain continues across rotation (_chain_head reads file .1).
 
     def append_raw(self, entry: dict) -> dict:
         """Append one entry (any writer), stamping seq + chained hash (M33)."""
-        with self._lock:
+        with self.locked():
             self._rotate_if_needed()
             seq, prev = self._chain_head()
             entry = dict(entry)
@@ -318,7 +350,6 @@ class AuditLog(AuditSink):
             # caller, and the gateway answers 503 fail-closed (C12).
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, default=str) + "\n")
-            self._last = (entry["seq"], entry["hash"])
         return entry
 
     def read_approvals(self, n: int) -> list[dict]:
@@ -348,7 +379,7 @@ class AuditLog(AuditSink):
             result, self.redact_keys, self._normalized_redact))
         if (entry["decision"] == "require_approval"
                 and not entry.get("approval_of")):
-            with self._lock:
+            with self.locked():
                 with self.approvals_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(entry, default=str) + "\n")
         return entry

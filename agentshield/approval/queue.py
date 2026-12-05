@@ -164,7 +164,7 @@ class AuditLogApprovalStore(ApprovalStore):
 
     def append(self, entry: dict) -> None:
         line = json.dumps(dict(entry), default=str) + "\n"
-        with self.audit._lock:
+        with self.audit.locked():
             with self.audit.approvals_path.open("a", encoding="utf-8") as fh:
                 fh.write(line)
         self.audit.append_raw(dict(entry))
@@ -556,15 +556,19 @@ class ApprovalQueue:
         """
         wanted = args_hash(call.tool_name, call.arguments, call.metadata,
                            call.trace_id, call.parent_id)
-        entries = self._entries()
-        holds = self._holds_by_id(entries)
-        for e in entries:
-            if (e.get("approval_of") and e.get("approval") == "approve"
-                    and e.get("args_hash") == wanted
-                    and self._approval_valid(e, entries)
-                    and not hold_expired(holds.get(e.get("approval_of"), {}))):
-                self._consume(e)
-                return True
+        # Read + consume under one lock: two workers must not both spend
+        # the same single-use approval. shortcut: the lock is host-local;
+        # Redis/Postgres stores across hosts need an atomic consume upgrade.
+        with self.audit.locked():
+            entries = self._entries()
+            holds = self._holds_by_id(entries)
+            for e in entries:
+                if (e.get("approval_of") and e.get("approval") == "approve"
+                        and e.get("args_hash") == wanted
+                        and self._approval_valid(e, entries)
+                        and not hold_expired(holds.get(e.get("approval_of"), {}))):
+                    self._consume(e)
+                    return True
         return False
 
     def authorized(self, shield: AgentShield, call: ToolCall) -> tuple[bool, str]:

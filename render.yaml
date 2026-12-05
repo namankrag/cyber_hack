@@ -1,44 +1,85 @@
-# Render deploy for the AgentShield demo (Docker runtime reads ./Dockerfile).
-# Set AGENTSHIELD_HARNESS_SECRET + AGENTSHIELD_API_KEY in the dashboard (sync: false).
+# Render Blueprint: gateway (private) + web console (public) (C22, C23).
+#
+# Plan choice (C22): persistent disks need a paid instance type, and the
+# audit trail, approvals, nonce store and enforce switch must survive a
+# restart, so the gateway runs on `starter` with a disk. Free instances have
+# no disk and are not offered here (that combination cannot keep the audit
+# trail). The web console keeps its sign-in sessions on its own small disk.
+#
+# Secrets (M94): every gateway secret is generated once by Render at
+# Blueprint creation and stored in Render's secret store; the web service
+# reads the SAME API/admin keys from the gateway (fromService), never a
+# copy. A service with a disk runs one instance; scale with
+# AGENTSHIELD_WORKERS (default 2).
+#
+# Set after the first deploy (sync: false = asked for in the dashboard):
+#   ADMIN_PASSWORD, OPERATOR_PASSWORD (16+ chars each, different), and
+#   PUBLIC_ORIGIN = the web service's public URL, e.g. https://<name>.onrender.com
 services:
-  - type: web
-    name: agentshield
+  - type: pserv
+    name: agentshield-gateway
     runtime: docker
-    plan: free
-    healthCheckPath: /health
-    # Audit durability (B7): Render restarts wipe the JSONL evidence trail
-    # unless the audit paths below live on this disk (needs a paid plan:
-    # free has no disks — delete the disk block on free and use a shared
-    # backend instead). Alternative without disks: Postgres/Redis backends
-    # (AGENTSHIELD_AUDIT_BACKEND / AGENTSHIELD_APPROVAL_BACKEND plus
-    # AGENTSHIELD_POSTGRES_DSN / AGENTSHIELD_REDIS_URL with the optional
-    # drivers installed — see docker-compose.yml and docs/SCALABILITY.md).
+    plan: starter
+    dockerfilePath: ./Dockerfile
     disk:
-      name: agentshield-audit
+      name: agentshield-state
       mountPath: /var/agentshield
       sizeGB: 1
     envVars:
-      # Auto-generate a strong, persistent harness secret so the trust /
-      # provenance demo ("can't fake trust", single-use + replay) works on
-      # deploy without manual steps. Override in the dashboard to rotate.
       - key: AGENTSHIELD_HARNESS_SECRET
         generateValue: true
       - key: AGENTSHIELD_API_KEY
-        sync: false
+        generateValue: true
       - key: AGENTSHIELD_ADMIN_KEY
-        sync: false
+        generateValue: true
+      - key: AGENTSHIELD_AUDIT_HMAC_KEY
+        generateValue: true
+      - key: AGENTSHIELD_WORKERS
+        value: "2"
+      - key: AGENTSHIELD_DETECTORS
+        value: heuristic
+      # The image already defaults these to the disk; stated for reviewers.
       - key: AGENTSHIELD_AUDIT_PATH
         value: /var/agentshield/audit.log.jsonl
       - key: AGENTSHIELD_REDTEAM_AUDIT_PATH
         value: /var/agentshield/audit.redteam.jsonl
-      # Shared-backend alternative (diskless, needs optional drivers):
-      # - key: AGENTSHIELD_AUDIT_BACKEND
-      #   value: postgres
-      # - key: AGENTSHIELD_APPROVAL_BACKEND
-      #   value: redis
-      # - key: AGENTSHIELD_POSTGRES_DSN
-      #   sync: false
-      # - key: AGENTSHIELD_REDIS_URL
-      #   sync: false
-      - key: AGENTSHIELD_DETECTORS
-        value: heuristic
+
+  - type: web
+    name: agentshield-web
+    runtime: node
+    plan: starter
+    rootDir: web
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start
+    healthCheckPath: /login
+    disk:
+      name: agentshield-web-sessions
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: ASG_SESSION_STORE
+        value: /var/data/sessions.json
+      # host:port of the private gateway; the proxy adds http://.
+      - key: AGENTSHIELD_API_URL
+        fromService:
+          type: pserv
+          name: agentshield-gateway
+          property: hostport
+      - key: AGENTSHIELD_API_KEY
+        fromService:
+          type: pserv
+          name: agentshield-gateway
+          envVarKey: AGENTSHIELD_API_KEY
+      - key: AGENTSHIELD_ADMIN_KEY
+        fromService:
+          type: pserv
+          name: agentshield-gateway
+          envVarKey: AGENTSHIELD_ADMIN_KEY
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: OPERATOR_PASSWORD
+        sync: false
+      - key: PUBLIC_ORIGIN
+        sync: false

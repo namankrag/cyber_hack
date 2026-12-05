@@ -6,6 +6,7 @@ than silently degrading enforcement.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -142,4 +143,12 @@ class Config:
             extra = [k.strip().lower() for k in redact_env.split(",") if k.strip()]
             kwargs["redact_keys"] = DEFAULT_REDACT_KEYS + [
                 k for k in extra if k not in DEFAULT_REDACT_KEYS]
+        if kwargs["api_key"] is not None and not os.getenv("AGENTSHIELD_HARNESS_SECRET"):
+            # Half-secured: HTTP auth is on, but no provenance tokens can be
+            # verified, so every self-asserted source resolves UNTRUSTED.
+            logging.getLogger(__name__).warning(
+                "AGENTSHIELD_API_KEY is set but AGENTSHIELD_HARNESS_SECRET is "
+                "not: provenance tokens cannot be verified, so self-asserted "
+                "sources resolve UNTRUSTED. Set the harness secret in any real "
+                "deployment.")
         return cls(**kwargs)

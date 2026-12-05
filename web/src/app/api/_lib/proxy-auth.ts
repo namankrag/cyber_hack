@@ -27,10 +27,15 @@ export type { SessionRole, SessionView };
  * defaulting to loopback inside a web container makes every call fail.
  * instrumentation.ts refuses to start a production server without it.
  */
-export const GATEWAY = (
+export const GATEWAY = withScheme(
   process.env.AGENTSHIELD_API_URL ||
-  (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:8000")
+  (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:8000"),
 ).replace(/\/+$/, "");
+
+/** Accepts a URL or a private-network "host:port" (Render's hostport). */
+function withScheme(value: string): string {
+  return !value || /^https?:\/\//.test(value) ? value : `http://${value}`;
+}
 export const API_KEY = process.env.AGENTSHIELD_API_KEY || "";
 export const ADMIN_KEY = process.env.AGENTSHIELD_ADMIN_KEY || "";
 

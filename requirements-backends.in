@@ -1,0 +1,5 @@
+# Optional shared-backend drivers (M90). Installed into the gateway image only
+# with --build-arg INSTALL_BACKENDS=1. Re-lock on Linux with:
+#   pip-compile --generate-hashes requirements-backends.in -o requirements-backends.lock
+psycopg[binary]
+redis

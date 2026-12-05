@@ -45,7 +45,9 @@ from ..engine_factory import AgentShield
 from ..audit.log import redact_and_truncate
 from ..models import PolicyReason, ToolCall
 from ..engine_factory import AuditWriteError
-from ..provenance import insecure_dev_mode, insecure_dev_opt_in, resolve_detail
+from ..provenance import (SharedReplayCache, insecure_dev_mode, insecure_dev_opt_in,
+                          resolve_detail, set_replay_cache)
+from ..shared_state import state_from_env
 
 _DOCS_ON = os.getenv("AGENTSHIELD_ENABLE_DOCS", "0") not in ("0", "")
 _log = logging.getLogger("agentshield.gateway")
@@ -66,13 +68,49 @@ app = FastAPI(
 shield = AgentShield()
 # Build the isolated red-team runtimes once at startup (B5), not per run.
 redteam.prime(shield)
-# Enforcement switch survives restarts (M40).
+# State shared by every worker / replica: provenance nonces (M31) and the
+# rate-limit counters (M32). Raises on a bad backend; never downgrades.
+_STATE = state_from_env(shield.audit.path)
+set_replay_cache(SharedReplayCache(_STATE))
+# Enforcement switch survives restarts (M40) and is shared by workers: each
+# request re-reads it (and the policy file) when another process changed it.
 _ENFORCE_STATE = Path(str(shield.audit.path) + ".enforce.json")
-if _ENFORCE_STATE.exists():
+_DISK_SEEN: dict[str, int | None] = {}
+
+
+def _mtime(path: Path) -> int | None:
     try:
-        shield.enforce = bool(json.loads(_ENFORCE_STATE.read_text())["enforced"])
-    except (ValueError, KeyError, OSError) as _exc:
-        raise RuntimeError(f"cannot read enforcement state {_ENFORCE_STATE}: {_exc}") from _exc
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _sync_from_disk() -> None:
+    m = _mtime(_ENFORCE_STATE)
+    if m is not None and m != _DISK_SEEN.get("enforce"):
+        try:
+            shield.enforce = bool(json.loads(_ENFORCE_STATE.read_text())["enforced"])
+        except (ValueError, KeyError, OSError) as exc:
+            raise RuntimeError(f"cannot read enforcement state {_ENFORCE_STATE}: {exc}") from exc
+        _DISK_SEEN["enforce"] = m
+    policy = Path(shield.config.policy_path)
+    m = _mtime(policy)
+    if "policy" not in _DISK_SEEN:
+        _DISK_SEEN["policy"] = m
+    elif m is not None and m != _DISK_SEEN["policy"]:
+        _DISK_SEEN["policy"] = m
+        try:
+            shield.reload_policy(policy.read_bytes(), source=str(policy))
+        except Exception:
+            # Keep enforcing the last good rules; the bad file is loud.
+            _log.exception("policy file %s changed but failed to load; "
+                           "keeping the previous policy", policy)
+            return
+        doclab._RUNTIMES.clear()
+        redteam._RUNTIMES.clear()
+
+
+_sync_from_disk()
 
 
 def _audit_sink_writable() -> tuple[bool, str]:
@@ -168,10 +206,6 @@ class BodySizeLimit:
             pass
 
 
-_RATE_BUCKETS: dict[str, list] = {}  # ip -> [window_minute, count]
-_RATE_CAP_IPS = 4096
-
-
 def _int_env(name: str, default: int) -> int:
     raw = (os.getenv(name) or "").strip()
     if not raw:
@@ -215,19 +249,13 @@ async def _rate_limit(request: Request, call_next):
     """
     if request.url.path in ("/health", "/ready"):
         return await call_next(request)
+    _sync_from_disk()  # another worker may have changed enforce / policy
     limit = _rate_limit_per_min()
     if limit > 0 and _credential_level(request.headers.get("x-api-key")) is not None:
         ip = _client_ip(request)
-        now_min = int(time.time() // 60)
-        bucket = _RATE_BUCKETS.get(ip)
-        if bucket is None or bucket[0] != now_min:
-            bucket = [now_min, 0]
-            _RATE_BUCKETS[ip] = bucket
-            if len(_RATE_BUCKETS) > _RATE_CAP_IPS:
-                _RATE_BUCKETS.pop(next(iter(_RATE_BUCKETS)))
-        bucket[1] += 1
-        if bucket[1] > limit:
-            if bucket[1] == limit + 1:  # one audit line per client per window
+        count = _STATE.hit(f"rl:{ip}", int(time.time() // 60))
+        if count > limit:
+            if count == limit + 1:  # one audit line per client per window
                 try:
                     shield.audit.append_raw({
                         "ts": time.time(), "call_id": f"rl_{secrets.token_hex(6)}",

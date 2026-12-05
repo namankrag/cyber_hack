@@ -15,3 +15,7 @@ reports/
 # and ~500MB of node_modules out of local `docker build .` contexts.
 web/
 *.local
+# Local runtime state must never be baked into the image.
+audit.log.*
+*.state.sqlite*
+*.jsonl.lock

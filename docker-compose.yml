@@ -1,97 +1,111 @@
-# AgentShield horizontal scale-out (item 5).
+# AgentShield: web console + horizontally scaled gateway.
 #
-#   docker compose up --build
+#   scripts/compose_env.sh          # once: writes .env with generated secrets
+#   docker compose up --build       # console on http://localhost:3000
 #
-# The decision engine is stateless, so the gateway scales by adding
-# replicas: gateway-a and gateway-b are identical FastAPI workers behind
-# your edge load balancer / Render / Fly / k8s Service. Redis and Postgres
-# are the shared backends for approvals + audit (images only — no new
-# Python dependencies; drivers stay lazy/optional, see docs/SCALABILITY.md).
+# Topology
+#   web      Next.js console, the only public entry point (:3000). It calls
+#            the gateway server-side at http://gateway:8000.
+#   gateway  FastAPI gateway, GATEWAY_REPLICAS copies (default 2), each with
+#            AGENTSHIELD_WORKERS uvicorn workers. Compose DNS round-robins
+#            "gateway" across replicas; put your own load balancer in front
+#            if you expose the API directly. Bound to 127.0.0.1 only.
 #
-# Default profile runs everything on JSONL/in-memory (no drivers needed):
-# the gateway image is unchanged (same Dockerfile). Flip a backend by
-# uncommenting the matching environment lines after installing the optional
-# driver in your image layer (`pip install "psycopg[binary]"` / redis).
+# Shared state (M90): every replica mounts ONE volume at /var/agentshield:
+# the audit chain (file-locked), approvals, nonce + rate store (SQLite) and
+# the enforce switch, plus the editable policy file. A hold created on one
+# replica is decidable and consumable on any other.
 #
-# KNOBS (documented in docs/SCALABILITY.md):
-#   AGENTSHIELD_DETECTORS=heuristic            detector set (llm adds latency)
-#   AGENTSHIELD_RATE_LIMIT_PER_MIN=600         per-IP backpressure per replica
-#   AGENTSHIELD_UPSTREAM_CMD / _ARGS           MCP stdio upstream to front
-#   AGENTSHIELD_UPSTREAM_TIMEOUT_S=30          one upstream round-trip budget
-#   AGENTSHIELD_AUDIT_BACKEND=jsonl|postgres|redis
-#   AGENTSHIELD_APPROVAL_BACKEND=audit|memory|postgres|redis
-#   AGENTSHIELD_POSTGRES_DSN                   e.g. below (compose DNS name)
-#   AGENTSHIELD_REDIS_URL                      e.g. below (compose DNS name)
-#   AGENTSHIELD_API_KEY / _ADMIN_KEY           gate the HTTP surface
-#   AGENTSHIELD_HARNESS_SECRET                 provenance tokens (prod: set it)
+# Secrets (C8, M94): there are NO defaults. All replicas must share one
+# harness secret, so compose refuses to start without it; scripts/
+# compose_env.sh generates every secret into a git-ignored .env (mode 600).
+#
+# Postgres/Redis (M21) are NOT started by default (the default profile does
+# not use them). To try them: rebuild with INSTALL_BACKENDS=1, set
+# POSTGRES_PASSWORD/REDIS_PASSWORD in .env, switch the backend variables
+# below, and run `docker compose --profile backends up --build`. Their
+# ports are never published.
+
+x-gateway-env: &gateway-env
+  AGENTSHIELD_HARNESS_SECRET: ${AGENTSHIELD_HARNESS_SECRET:?run scripts/compose_env.sh (one shared secret for all replicas)}
+  AGENTSHIELD_API_KEY: ${AGENTSHIELD_API_KEY:?run scripts/compose_env.sh}
+  AGENTSHIELD_ADMIN_KEY: ${AGENTSHIELD_ADMIN_KEY:?run scripts/compose_env.sh}
+  AGENTSHIELD_AUDIT_HMAC_KEY: ${AGENTSHIELD_AUDIT_HMAC_KEY:-}
+  AGENTSHIELD_WORKERS: ${AGENTSHIELD_WORKERS:-2}
+  AGENTSHIELD_DETECTORS: heuristic
+  AGENTSHIELD_RATE_LIMIT_PER_MIN: "600"
+  AGENTSHIELD_AUDIT_PATH: /var/agentshield/audit.log.jsonl
+  AGENTSHIELD_REDTEAM_AUDIT_PATH: /var/agentshield/audit.redteam.jsonl
+  AGENTSHIELD_POLICY_PATH: /var/agentshield/policy/default.yaml
+  AGENTSHIELD_POLICY_SEED_FROM: /app/policies/default.yaml
+  AGENTSHIELD_AUDIT_BACKEND: jsonl
+  AGENTSHIELD_APPROVAL_BACKEND: audit
+  AGENTSHIELD_STATE_BACKEND: sqlite
+  # With --profile backends (and INSTALL_BACKENDS=1):
+  # AGENTSHIELD_AUDIT_BACKEND: postgres
+  # AGENTSHIELD_APPROVAL_BACKEND: redis
+  # AGENTSHIELD_STATE_BACKEND: redis
+  # AGENTSHIELD_POSTGRES_DSN: postgresql://agentshield:${POSTGRES_PASSWORD}@postgres:5432/agentshield
+  # AGENTSHIELD_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
 
 services:
-  gateway-a:
-    build: .
+  gateway:
+    build:
+      context: .
+      args:
+        INSTALL_BACKENDS: ${INSTALL_BACKENDS:-0}
+    environment: *gateway-env
+    volumes:
+      - agentshield-state:/var/agentshield
+    deploy:
+      replicas: ${GATEWAY_REPLICAS:-2}
+    # Loopback only (one host port per replica); the web proxy is the public
+    # path. Remove this block to keep the API fully private.
     ports:
-      - "8000:8000"
-    environment:
-      AGENTSHIELD_DETECTORS: heuristic
-      AGENTSHIELD_RATE_LIMIT_PER_MIN: "600"
-      AGENTSHIELD_AUDIT_BACKEND: jsonl
-      AGENTSHIELD_APPROVAL_BACKEND: audit
-      # SHARED harness secret across replicas so a token minted on one gateway
-      # verifies on the other (demo default; override via env for real deploys).
-      AGENTSHIELD_HARNESS_SECRET: ${AGENTSHIELD_HARNESS_SECRET:-demo-shared-harness-secret-change-me}
-      # Postgres audit + Redis approvals (needs optional drivers installed):
-      # AGENTSHIELD_AUDIT_BACKEND: postgres
-      # AGENTSHIELD_APPROVAL_BACKEND: redis
-      # AGENTSHIELD_POSTGRES_DSN: postgresql://agentshield:agentshield@postgres:5432/agentshield
-      # AGENTSHIELD_REDIS_URL: redis://redis:6379/0
-      # AGENTSHIELD_API_KEY: ${AGENTSHIELD_API_KEY:-}
-      # AGENTSHIELD_ADMIN_KEY: ${AGENTSHIELD_ADMIN_KEY:-}
-    depends_on:
-      - redis
-      - postgres
+      - "127.0.0.1:8000-8009:8000"
 
-  gateway-b:
-    build: .
+  web:
+    build: ./web
     ports:
-      - "8001:8000"
+      - "3000:3000"
     environment:
-      AGENTSHIELD_DETECTORS: heuristic
-      AGENTSHIELD_RATE_LIMIT_PER_MIN: "600"
-      AGENTSHIELD_AUDIT_BACKEND: jsonl
-      AGENTSHIELD_APPROVAL_BACKEND: audit
-      # SHARED harness secret (same value as gateway-a) so tokens verify on
-      # either replica.
-      AGENTSHIELD_HARNESS_SECRET: ${AGENTSHIELD_HARNESS_SECRET:-demo-shared-harness-secret-change-me}
-      # AGENTSHIELD_AUDIT_BACKEND: postgres
-      # AGENTSHIELD_APPROVAL_BACKEND: redis
-      # AGENTSHIELD_POSTGRES_DSN: postgresql://agentshield:agentshield@postgres:5432/agentshield
-      # AGENTSHIELD_REDIS_URL: redis://redis:6379/0
-      # AGENTSHIELD_API_KEY: ${AGENTSHIELD_API_KEY:-}
-      # AGENTSHIELD_ADMIN_KEY: ${AGENTSHIELD_ADMIN_KEY:-}
+      AGENTSHIELD_API_URL: http://gateway:8000
+      AGENTSHIELD_API_KEY: ${AGENTSHIELD_API_KEY:?run scripts/compose_env.sh}
+      AGENTSHIELD_ADMIN_KEY: ${AGENTSHIELD_ADMIN_KEY:?run scripts/compose_env.sh}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?run scripts/compose_env.sh}
+      OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:3000}
+    volumes:
+      - agentshield-web-sessions:/data
     depends_on:
-      - redis
-      - postgres
+      gateway:
+        condition: service_healthy
 
-  # Shared approval + cache backend (images only).
   redis:
+    profiles: ["backends"]
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    command: ["redis-server", "--appendonly", "yes"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - 'test -n "$$REDIS_PASSWORD" || { echo "REDIS_PASSWORD is required" >&2; exit 1; }; exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"'
     volumes:
       - agentshield-redis:/data
 
-  # Shared audit backend (images only).
   postgres:
+    profiles: ["backends"]
     image: postgres:16-alpine
-    ports:
-      - "5432:5432"
     environment:
       POSTGRES_USER: agentshield
-      POSTGRES_PASSWORD: agentshield
+      # The image refuses to start with an empty password.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: agentshield
     volumes:
       - agentshield-postgres:/var/lib/postgresql/data
 
 volumes:
+  agentshield-state:
+  agentshield-web-sessions:
   agentshield-redis:
   agentshield-postgres:

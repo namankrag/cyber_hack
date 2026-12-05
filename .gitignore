@@ -14,3 +14,6 @@ audit.log.approvals.jsonl
 *.approvals.jsonl
 *.enforce.json
 audit.log.jsonl.*
+*.jsonl.lock
+*.state.sqlite
+*.state.sqlite-*
