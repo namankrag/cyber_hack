@@ -16,7 +16,8 @@ succeed — and make sure it still can't *do* anything.
 ## The 30-second version
 
 **Judges:** start with [docs/JUDGE_GUIDE.md](docs/JUDGE_GUIDE.md), a
-3-minute click path through the live demo.
+3-minute click path. **Not yet deployed:** there is no public demo URL;
+run it locally with `scripts/compose_env.sh && docker compose up --build`.
 **Web console (local):** run the gateway (`uvicorn agentshield.gateway.app:app`),
 then `cd web && npm install && npm run dev` and open `http://localhost:3000`.
 The homepage "Try a decision" sends real calls to the gateway; `/workspace` is
@@ -285,8 +286,7 @@ Exploit-proof: same poisoned pair under gate OFF (leaks) vs ON (DENY/HOLD + quot
 
 Bind 0.0.0.0. `/health` liveness, `/ready` readiness.
 Render: `uvicorn agentshield.gateway.app:app --host 0.0.0.0 --port $PORT`, healthCheckPath /health, secrets in dashboard env, ephemeral FS.
-Fly: `fly launch` Dockerfile + fly.toml, internal_port == uvicorn port, http_checks /health, `fly secrets set`, volumes for persistence.
-HF Docker Spaces: sdk docker README YAML, app_port 7860, UID 1000, secrets as env, 50GB ephemeral, /data paid persistent.
+Supported deploy paths: Docker Compose and Render (see docs/DEPLOY.md). Fly.io and Hugging Face Spaces have no config in this repo and are not supported.
 Shipped: `AGENTSHIELD_ENFORCE` OFF/ON + key-gated POST /v1/admin/enforce, POST /v1/admin/reset, GET /v1/evidence (health + enforced + provenance_dev_mode + redacted audit tail). `/v1/admin/*` additionally honors a split `AGENTSHIELD_ADMIN_KEY`. Fallback video 90-120s OFF-vs-ON.
 Pitch: AI agents get hijacked by any doc they read. AgentShield is the code boundary between agent and tools, every call allow/deny/approval with proof, so even a compromised model cannot leak.
 

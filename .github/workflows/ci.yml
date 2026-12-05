@@ -1,0 +1,114 @@
+# Main CI (C25, M101, M102, M104): backend, web, Docker and Semgrep.
+# Every Python job installs the hash-pinned LOCK, never the loose
+# requirements.txt, so CI and the Docker image test the same dependencies.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Lock matches requirements.txt (freshness)
+        run: |
+          python scripts/check_lock.py requirements.txt requirements.lock
+          python scripts/check_lock.py patchproof/requirements.txt requirements.lock
+      - name: Install the lock (hash-checked; fails on any unpinned dependency)
+        run: |
+          pip install --require-hashes -r requirements.lock
+          pip install --require-hashes -r requirements-dev.lock
+      - name: Install Semgrep (isolated venv) so the Semgrep engine tests run
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install -q semgrep==1.188.0
+          mkdir -p "$RUNNER_TEMP/bin" && ln -s "$RUNNER_TEMP/semgrep/bin/semgrep" "$RUNNER_TEMP/bin/semgrep"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: pytest with coverage gate
+        run: |
+          coverage run --source=agentshield,secureai -m pytest -q -p no:cacheprovider
+          coverage report --fail-under=75 | tail -1
+      - name: PatchProof suite
+        working-directory: patchproof
+        run: python -m pytest -q -p no:cacheprovider tests/
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: npm ci / typecheck / lint / build
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run lint
+          npm run build
+      - name: Start a gateway for the proxy smoke test
+        run: |
+          pip install --require-hashes -r requirements.lock
+          gen() { python -c 'import secrets; print(secrets.token_urlsafe(32))'; }
+          echo "AGENTSHIELD_API_KEY=$(gen)" >> "$GITHUB_ENV"
+          echo "AGENTSHIELD_ADMIN_KEY=$(gen)" >> "$GITHUB_ENV"
+          echo "AGENTSHIELD_HARNESS_SECRET=$(gen)" >> "$GITHUB_ENV"
+      - name: Proxy security smoke test (allowlist, CSRF, sessions, caps, traversal)
+        env:
+          AGENTSHIELD_API_URL: http://127.0.0.1:8000
+          AGENTSHIELD_AUDIT_PATH: ${{ runner.temp }}/audit.log.jsonl
+          AGENTSHIELD_DOCLAB_WARMUP: "0"
+          NODE_ENV: production
+        run: |
+          uvicorn agentshield.gateway.app:app --host 127.0.0.1 --port 8000 > "$RUNNER_TEMP/gw.log" 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8000/health && break; sleep 1; done
+          web/scripts/smoke.sh
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build gateway image
+        run: docker build -t agentshield-gateway:ci .
+      - name: Build web image
+        run: docker build -t agentshield-web:ci web
+      - name: Gateway container starts, drops root, and is ready
+        run: |
+          docker run -d --name gw -p 8000:8000 \
+            -e AGENTSHIELD_API_KEY=ci-key-$(date +%s%N) agentshield-gateway:ci
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8000/ready && break; sleep 1; done
+          curl -sf http://127.0.0.1:8000/ready
+          test "$(docker exec gw sh -c 'grep ^Uid /proc/1/status' | awk '{print $2}')" = 1000
+      - name: Web container refuses a bad config
+        run: |
+          set +e
+          docker run --rm -e ADMIN_PASSWORD=short -e AGENTSHIELD_API_URL=http://x agentshield-web:ci
+          test $? -ne 0
+
+  semgrep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Semgrep SAST gate (registry rulesets; planted fixtures excluded)
+        run: scripts/semgrep_gate.sh

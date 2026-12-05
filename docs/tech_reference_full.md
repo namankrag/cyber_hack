@@ -68,8 +68,7 @@ Risk: Windows beta needs PYTHONUTF8=1 — prefer Linux/macOS runners. Which p/de
 
 Gateway binds 0.0.0.0; /health liveness, /ready readiness 503 unless loaded.
 Render: start `uvicorn agentshield.gateway.app:app --host 0.0.0.0 --port $PORT`, healthCheckPath /health, secrets dashboard env, ephemeral FS (paid disk e.g. /var/data for audit/Chroma).
-Fly: `fly launch` Dockerfile+fly.toml, internal_port==uvicorn port, http_checks /health, `fly secrets set` restarts machine, volumes 1:1.
-HF Docker Spaces: sdk docker README YAML, app_port 7860, UID 1000, secrets as env, 50GB ephemeral, /data paid persistent, 2vCPU/16GB.
+(Fly.io and Hugging Face Spaces were researched but have no config in this repo; they are not supported deploy targets.)
 Proposed NOT yet in app.py: OFF/ON `AGENTSHIELD_ENFORCE` + POST /v1/admin/enforce key-gated (still logs enforcement_disabled); RESET POST /v1/admin/reset reload policy + clear demo audit-logged; GET /v1/evidence health+ready, OFF/ON pair, redacted audit tail, pytest log, semgrep summary, URL/SHA/time.
 Video: 90-120s OFF-vs-ON + health/tests, unlisted YouTube + mp4, auto-offer after 2 failed /health polls. No live URLs exist yet.
 

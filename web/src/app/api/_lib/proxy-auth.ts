@@ -115,6 +115,7 @@ const EXACT_ROUTES = new Set([
   "POST v1/redteam/run",
   "GET v1/evidence/reports",
   "GET v1/document/samples",
+  "GET v1/document/status",
   "POST v1/document/analyze",
   "POST v1/mcp/demo",
   "POST v1/mcp/call",

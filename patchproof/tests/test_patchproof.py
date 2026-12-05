@@ -101,6 +101,17 @@ def test_semgrep_engine_runs_and_finds_sqli():
     assert "sqli" in ids
 
 
+@pytest.mark.skipif(not semgrep_adapter.available(), reason="semgrep not installed")
+def test_semgrep_engine_matches_ast_and_proves_every_class():
+    """M58: Semgrep covers all five planted classes, agrees with the AST
+    engine finding-for-finding, and its findings run end to end."""
+    def keys(engine):
+        return sorted((f.rule_id, f.line) for f in scan(TARGET, engine=engine))
+    assert keys("semgrep") == keys("ast") == keys("both")
+    result = run_pipeline(TARGET, engine="semgrep")
+    assert (result.raw_alerts, result.confirmed, result.fixed) == (10, 5, 5)
+
+
 def test_both_engine_dedupes():
     fs = scan(TARGET, engine="both")
     keys = [(f.rule_id, f.line) for f in fs]

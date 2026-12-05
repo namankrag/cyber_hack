@@ -1,0 +1,3 @@
+# CI-only tooling (M101). Re-lock on Linux with:
+#   pip-compile --generate-hashes requirements-dev.in -o requirements-dev.lock
+coverage

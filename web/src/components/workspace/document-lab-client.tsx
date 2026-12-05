@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
-import { apiPost } from "@/lib/api/client";
+import { apiGet, apiPost } from "@/lib/api/client";
 import { toApiFailure, type ApiFailure } from "@/lib/api/errors";
 import { formatNumber } from "@/lib/api/format";
 import type {
@@ -45,8 +45,13 @@ import {
 
 const ACCEPT = ".pdf,.txt,.md,.html,.htm,.eml,.csv,.json,.log,.xml";
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
-// C19: matches the proxy budget (300 s) for a cold model load on first run.
+// C19: matches the proxy budget (300 s) for a cold first run.
 const ANALYZE_TIMEOUT_MS = 300_000;
+
+interface CodeLayerStatus {
+  state: "cold" | "warming" | "warm";
+  elapsed_s: number | null;
+}
 
 const SAMPLE_PDFS = [
   { href: "/samples/poisoned_vendor_report.pdf", label: "Poisoned vendor report", note: "hidden data-exfiltration order" },
@@ -83,6 +88,7 @@ export function DocumentLabClient() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [slow, setSlow] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [codeLayer, setCodeLayer] = useState<CodeLayerStatus | null>(null);
   const [lastDuration, setLastDuration] = useState<number | null>(null);
   const [label, setLabel] = useState<string | null>(null);
   const [result, setResult] = useState<DocumentAnalysis | null>(null);
@@ -108,6 +114,15 @@ export function DocumentLabClient() {
     const startedAt = Date.now();
     setElapsed(0);
     const tick = window.setInterval(() => setElapsed(Math.floor((Date.now() - startedAt) / 1000)), 250);
+    // M70: while a cold run is in progress, show the code layer's real state.
+    setCodeLayer(null);
+    const poll = window.setInterval(() => {
+      apiGet<CodeLayerStatus>("/v1/document/status", controller.signal)
+        .then((s) => {
+          if (inFlight.current === controller) setCodeLayer(s);
+        })
+        .catch(() => {});
+    }, 2000);
     try {
       const response = await apiPost<DocumentAnalysis>(
         "/v1/document/analyze",
@@ -125,6 +140,7 @@ export function DocumentLabClient() {
     } finally {
       window.clearTimeout(slowTimer);
       window.clearInterval(tick);
+      window.clearInterval(poll);
       setLastDuration((Date.now() - startedAt) / 1000);
       if (inFlight.current === controller) inFlight.current = null;
     }
@@ -258,8 +274,15 @@ export function DocumentLabClient() {
               <li className={cn(slow && "is-active")}>
                 {slow ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <span className="ws-doclab-dot" />}
                 Root-cause fix · if anything is blocked: exploit-proving, patching and verifying the targeted
-                code (the first run can take a few minutes while the model loads; later runs reuse the verified result)
+                code. After a gateway restart the first run re-proves every fix: seconds on an idle server, up to a
+                few minutes on a busy one. Later runs reuse the verified result.
               </li>
+              {codeLayer?.state === "warming" ? (
+                <li className="is-active">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Code layer is warming up (
+                  {codeLayer.elapsed_s ?? 0}s so far). Your request is queued behind it and continues automatically.
+                </li>
+              ) : null}
             </ol>
           </CardBody>
         </Card>

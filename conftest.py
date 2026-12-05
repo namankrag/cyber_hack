@@ -18,6 +18,8 @@ _config._load_dotenv = lambda: None
 import os as _os
 
 _os.environ.setdefault("AGENTSHIELD_INSECURE_DEV", "1")
+# Gateway tests reload the app often; no background pipeline warm-up there.
+_os.environ.setdefault("AGENTSHIELD_DOCLAB_WARMUP", "0")
 
 # Approvals now persist and are honoured by every check, so tests must not
 # share the repo-root audit/approvals files across runs.

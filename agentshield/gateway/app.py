@@ -112,6 +112,13 @@ def _sync_from_disk() -> None:
 
 _sync_from_disk()
 
+# C19: warm the Document Lab code layer in the background at boot.
+if os.getenv("AGENTSHIELD_DOCLAB_WARMUP", "1") not in ("0", "1"):
+    raise ValueError("AGENTSHIELD_DOCLAB_WARMUP must be 0 or 1")
+if os.getenv("AGENTSHIELD_DOCLAB_WARMUP", "1") == "1":
+    import threading as _threading
+    _threading.Thread(target=doclab.warm_up, name="doclab-warmup", daemon=True).start()
+
 
 def _audit_sink_writable() -> tuple[bool, str]:
     """Probe the audit sink without writing a record (C12)."""
@@ -763,6 +770,12 @@ def document_samples() -> dict:
     return {"samples": [{"id": key, "title": s["title"], "filename": s["filename"]}
                         for key, s in doclab.SAMPLES.items()],
             "max_file_bytes": doclab.MAX_FILE_BYTES}
+
+
+@app.get("/v1/document/status", dependencies=[Depends(require_api_key)])
+def document_status() -> dict:
+    """Code-layer readiness, polled by the console during a cold run (M70)."""
+    return doclab.status()
 
 
 @app.post("/v1/document/analyze", dependencies=[Depends(require_api_key)])

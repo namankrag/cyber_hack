@@ -60,7 +60,48 @@ rules:
     message: "Hardcoded credential used for authentication (CWE-798)"
     metadata: {cwe: "CWE-798", rule_id: "secret"}
     patterns:
-      - pattern: $VAR = "..."
+      - pattern-either:
+          - pattern: $VAR = "$VAL"
+          - pattern: "$VAR: $T = \"$VAL\""
       - metavariable-regex:
           metavariable: $VAR
           regex: (?i).*(api[_-]?key|secret|token|password|passwd|private[_-]?key)$
+      # An empty default (e.g. a form field `password: str = ""`) is not a credential.
+      - metavariable-regex:
+          metavariable: $VAL
+          regex: .+
+
+  - id: patchproof-xss
+    languages: [python]
+    severity: ERROR
+    message: "Request input reflected into HTML without escaping (CWE-79)"
+    metadata: {cwe: "CWE-79", rule_id: "xss"}
+    patterns:
+      - pattern-inside: |
+          @$APP.$METHOD(...)
+          def $F(...):
+              ...
+      - pattern-either:
+          - pattern: return $S % $X
+          - pattern: return $S + $X
+      - metavariable-regex:
+          metavariable: $S
+          regex: ^["']\s*<
+
+  - id: patchproof-idor
+    languages: [python]
+    severity: ERROR
+    message: "Object fetched by a client-supplied id with no ownership check (CWE-639)"
+    metadata: {cwe: "CWE-639", rule_id: "idor"}
+    patterns:
+      - pattern-inside: |
+          @$APP.$METHOD("$PATH")
+          def $F(..., $ID: int, ...):
+              ...
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: .*<int:\w+>.*
+      - pattern: $C.execute("$SQL", ($ID,))
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: (?i)^select\b.*\bwhere\s+id\s*=\s*\?

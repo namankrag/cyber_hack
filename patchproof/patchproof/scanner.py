@@ -583,35 +583,50 @@ def scan(path: str | Path, engine: str = "auto") -> list[Finding]:
                   "engine only")
             engine = "ast"
 
-    findings: list[Finding] = []
-    if engine in ("ast", "both"):
-        findings += scan_file(path)
+    ast_findings = scan_file(path)  # also the request-shape source for Semgrep hits
+    findings: list[Finding] = list(ast_findings) if engine in ("ast", "both") else []
     if engine in ("semgrep", "both"):
         try:
-            findings += semgrep_adapter.scan_file(path)
+            semgrep_hits = semgrep_adapter.scan_file(path)
         except Exception as exc:
             # "semgrep" alone re-raises; "both" degrades to AST LOUDLY (M56).
             if engine == "semgrep":
                 raise
             _warn(f"engine 'both': Semgrep failed ({exc}); results are "
                   "AST-only")
+            semgrep_hits = []
+        # M58: a Semgrep hit is the same weakness as the AST finding with the
+        # same base rule inside the same function (decoy labels and the
+        # reported line can differ, e.g. IDOR: def line vs execute line).
+        # Matched hits reuse the AST finding (its request shape is what the
+        # exploit step needs); unmatched hits stay Semgrep-only.
+        spans = _function_spans(path)
+        def owner(line: int):
+            inside = [sp for sp in spans if sp[0] <= line <= sp[1]]
+            return min(inside, key=lambda sp: sp[1] - sp[0]) if inside else None
+        for hit in semgrep_hits:
+            here = owner(hit.line)
+            twin = next((f for f in ast_findings
+                         if _base_rule(f.rule_id) == hit.rule_id
+                         and (owner(f.line) == here if here is not None
+                              else f.line == hit.line)), None)
+            if twin is None:
+                findings.append(hit)
+            elif twin not in findings:
+                findings.append(twin)
 
-    # De-duplicate: the same weakness seen by both engines is one finding.
-    # The AST finding wins so the request shape (route/method/param/sink)
-    # survives a Semgrep duplicate; a Semgrep-only finding is enriched from
-    # the AST pass when it matches the same rule and line.
     merged: dict[tuple[str, int], Finding] = {}
     for f in findings:
         merged.setdefault((f.rule_id, f.line), f)
-    ast_shapes = {(f.rule_id, f.line): f for f in findings if f.route}
-    for key, f in merged.items():
-        if not f.route and key in ast_shapes:
-            shape = ast_shapes[key]
-            f.route, f.method, f.param, f.sink = (
-                shape.route, shape.method, shape.param, shape.sink)
     out = list(merged.values())
     out.sort(key=lambda f: (f.severity != Severity.CRITICAL, f.line))
     return out
+
+
+def _function_spans(path: str | Path) -> list[tuple[int, int]]:
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    return [(n.lineno, n.end_lineno or n.lineno) for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]
 
 
 def scan_file(path: str | Path) -> list[Finding]:

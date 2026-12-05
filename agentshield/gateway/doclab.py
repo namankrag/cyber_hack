@@ -171,6 +171,25 @@ def _analysis_runtime(shield: AgentShield) -> AgentShield:
     runtime.enforce = shield.enforce
     return runtime
 _PIPELINE_LOCK = threading.Lock()
+#: Code-layer readiness for the UI (C19/M70): cold -> warming -> warm.
+_WARM_STATE: dict = {"state": "cold", "started_at": None}
+
+
+def status() -> dict:
+    started = _WARM_STATE.get("started_at")
+    return {"state": _WARM_STATE["state"],
+            "elapsed_s": round(time.time() - started, 1) if started else None}
+
+
+def warm_up() -> None:
+    """Run the code-layer pipeline once at boot (C19), off the request path,
+    so the first Document Lab click does not pay the cold start."""
+    from secureai.bridge import TOOL_SOURCES
+    for source in sorted(set(TOOL_SOURCES.values())):
+        try:
+            _pipeline_view(source)
+        except Exception:  # noqa: BLE001 - warm-up is best effort; requests retry
+            logging.getLogger(__name__).exception("Document Lab warm-up failed for %s", source)
 
 
 # ---------------------------------------------------------------- extraction
@@ -382,7 +401,12 @@ def _pipeline_view(source: str) -> dict:
         if cached is not None:
             return {**cached, "cached": True}
         started = time.time()
-        result, _events = harden_target(source, engine="ast")
+        _WARM_STATE.update(state="warming", started_at=started)
+        try:
+            result, _events = harden_target(source, engine="ast")
+        finally:
+            _WARM_STATE.update(state="warm" if _PIPELINE_CACHE else "cold",
+                               started_at=None)
         rel = _relative(str(target))
         abs_prefix = str(target)
         issues = []
@@ -431,8 +455,13 @@ def _pipeline_view(source: str) -> dict:
             "computed_at": started,
             "duration_ms": round((time.time() - started) * 1000),
         }
-        _PIPELINE_CACHE[key] = view
-        return {**view, "cached": False}
+        # M69: never pin a failed / incomplete run for the process lifetime;
+        # the next request recomputes instead of replaying a bad result.
+        complete = result.confirmed > 0 and result.fixed == result.confirmed
+        if complete:
+            _PIPELINE_CACHE[key] = view
+            _WARM_STATE["state"] = "warm"
+        return {**view, "cached": False, "complete": complete}
 
 
 def _ps2(decisions: list[dict]) -> dict:

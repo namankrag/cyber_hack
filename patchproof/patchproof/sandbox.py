@@ -28,7 +28,14 @@ from .models import CheckResult, ExploitResult, Finding
 __all__ = ["FIXTURE_CHECK_TIMEOUT_SECONDS", "assert_bundled_fixture_target",
            "client_from_source", "run_fixture_jobs"]
 
+#: CPU-seconds budget for one batch of fixture jobs (C16). CPU time, not
+#: wall time: a runaway candidate burns CPU and is killed, while a batch that
+#: is merely starved by a loaded machine (CI, a full test suite) still
+#: finishes. Measured batches use 0.1-1.7 s wall even under load.
 FIXTURE_CHECK_TIMEOUT_SECONDS = 10
+#: Wall-clock safety net for candidates that hang WITHOUT using CPU (sleep,
+#: blocking I/O). Generous on purpose so contention never trips it.
+FIXTURE_WALL_TIMEOUT_SECONDS = 180
 
 
 # --------------------------------------------------------------------------
@@ -141,8 +148,18 @@ def client_from_source(source: str):
         tmp.unlink(missing_ok=True)
 
 
-def _fixture_jobs_worker(send_conn, jobs: list[dict]) -> None:
+def _limit_cpu(cpu_s: float) -> None:
+    try:
+        import resource
+    except ImportError:  # pragma: no cover - Windows: wall deadline only
+        return
+    soft = max(1, int(cpu_s + 0.999))
+    resource.setrlimit(resource.RLIMIT_CPU, (soft, soft + 1))
+
+
+def _fixture_jobs_worker(send_conn, jobs: list[dict], cpu_s: float = FIXTURE_CHECK_TIMEOUT_SECONDS) -> None:
     """Child-process worker. It imports only the caller-provided fixture copy."""
+    _limit_cpu(cpu_s)
     try:
         from .checks import exploit_for_finding, regression_suite
         from .models import CheckResult as _CR
@@ -179,14 +196,16 @@ def _fixture_jobs_worker(send_conn, jobs: list[dict]) -> None:
         send_conn.close()
 
 
-def run_fixture_jobs(jobs: list[dict], timeout_s: float = FIXTURE_CHECK_TIMEOUT_SECONDS) -> dict:
+def run_fixture_jobs(jobs: list[dict], timeout_s: float = FIXTURE_CHECK_TIMEOUT_SECONDS,
+                     wall_timeout_s: float = FIXTURE_WALL_TIMEOUT_SECONDS) -> dict:
     """Run exploit/regression jobs in an isolated, time-bounded child process.
 
     Jobs are intentionally passed as source strings from a manifest-pinned
     fixture or a temporary patched copy created by PatchProof/SecureAI. If code
     does not finish before the deadline, the worker is terminated and the
     caller gets a TimeoutError; a hanging candidate cannot wedge the evaluator
-    or CLI.
+    or CLI. ``timeout_s`` is a CPU-time budget (POSIX RLIMIT_CPU);
+    ``wall_timeout_s`` only catches hangs that do not use CPU.
     """
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
@@ -195,15 +214,21 @@ def run_fixture_jobs(jobs: list[dict], timeout_s: float = FIXTURE_CHECK_TIMEOUT_
     prepared = [_resolve_job(dict(job)) for job in jobs]
     receive_conn, send_conn = multiprocessing.get_context("spawn").Pipe(duplex=False)
     process = multiprocessing.get_context("spawn").Process(
-        target=_fixture_jobs_worker, args=(send_conn, prepared), daemon=True)
+        target=_fixture_jobs_worker, args=(send_conn, prepared, timeout_s), daemon=True)
     process.start()
     send_conn.close()
     try:
-        if not receive_conn.poll(timeout_s):
+        if not receive_conn.poll(wall_timeout_s):
             process.terminate()
             process.join(timeout=2)
-            raise TimeoutError(f"fixture checks exceeded {timeout_s:.1}s sandbox deadline")
-        payload = receive_conn.recv()
+            raise TimeoutError(f"fixture checks hung: no result within "
+                               f"{wall_timeout_s:g}s wall clock")
+        try:
+            payload = receive_conn.recv()
+        except EOFError:
+            process.join(timeout=2)
+            raise TimeoutError(f"fixture checks exceeded the {timeout_s:g} CPU-second "
+                               f"sandbox budget (child exit {process.exitcode})") from None
         process.join(timeout=2)
         if process.is_alive():
             process.terminate()

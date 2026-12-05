@@ -5,6 +5,8 @@ the patched copy. Deliberately weak blocklist patches stop the canned probe
 but fall to a variant, and the gate must reject them with verdict
 "PATCH BYPASSABLE" naming the bypassing payload.
 """
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -139,3 +141,24 @@ def test_weak_patches_are_never_pipeline_selected():
     for rule_id, weak in WEAK_PATCHES.items():
         assert patch_for(VULN, rule_id) is not weak
     assert set(WEAK_PATCHES) == {"sqli", "cmdi", "xss", "pathtrav"}
+
+
+def _burn_cpu_with_budget():
+    from patchproof.sandbox import _limit_cpu
+    _limit_cpu(1)
+    while True:
+        pass
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_CPU is POSIX")
+def test_sandbox_cpu_budget_kills_runaway_code():
+    """C16: the sandbox deadline is CPU time, so a runaway candidate is
+    killed while a merely CPU-starved batch is not."""
+    import multiprocessing
+    import signal
+    proc = multiprocessing.get_context("fork").Process(target=_burn_cpu_with_budget)
+    started = time.time()
+    proc.start()
+    proc.join(30)
+    assert proc.exitcode == -signal.SIGXCPU
+    assert time.time() - started < 30

@@ -53,6 +53,9 @@ def test_platform_run_connects_both_layers():
                for e in runtime)
     # bridge fired and produced verified code fixes
     assert "read_customer_db" in result.triggered_scans
-    assert sum(1 for e in code if e.status is Status.FIXED) == 5
+    # M61: the block opens only read_customer_db's own code path
+    # (sqli, idor, pathtrav), each proven and fixed; decoys are rejected.
+    fixed = [e for e in code if e.status is Status.FIXED]
+    assert len(fixed) == len(bridge.TOOL_RULES["read_customer_db"]) == 3
     # every code event is linked back to the runtime trigger
     assert all(e.links for e in code)
