@@ -5,16 +5,39 @@
  * secrets (ADMIN_PASSWORD, ADMIN_KEY) from the process environment.
  */
 
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
+import {
+  SESSION_TTL_SECONDS,
+  createSession,
+  destroySession,
+  loginThrottled as storeLoginThrottled,
+  noteLoginFailure as storeNoteLoginFailure,
+  noteLoginSuccess as storeNoteLoginSuccess,
+  readSession,
+  type SessionRole,
+  type SessionView,
+} from "./sessions";
 
-export const GATEWAY = (process.env.AGENTSHIELD_API_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
+export { SESSION_TTL_SECONDS };
+export type { SessionRole, SessionView };
+
+/**
+ * Gateway URL. In production it must be set explicitly (M93): silently
+ * defaulting to loopback inside a web container makes every call fail.
+ * instrumentation.ts refuses to start a production server without it.
+ */
+export const GATEWAY = (
+  process.env.AGENTSHIELD_API_URL ||
+  (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:8000")
+).replace(/\/+$/, "");
 export const API_KEY = process.env.AGENTSHIELD_API_KEY || "";
 export const ADMIN_KEY = process.env.AGENTSHIELD_ADMIN_KEY || "";
 
 export const ADMIN_SESSION_COOKIE = "asg_admin";
-export const SESSION_TTL_SECONDS = 8 * 60 * 60;
 export const MAX_PROXY_BODY_BYTES = 64 * 1024;
+/** Minimum ADMIN_PASSWORD / OPERATOR_PASSWORD length (M6). */
+export const MIN_PASSWORD_LENGTH = 16;
 
 /**
  * The Document Lab upload is the one route that carries a whole file (a
@@ -30,13 +53,29 @@ export function maxBodyBytesFor(joinedPath: string): number {
 }
 
 export function upstreamTimeoutMsFor(joinedPath: string): number {
-  return joinedPath === DOCUMENT_ANALYZE_ROUTE ? 60_000 : 12_000;
+  // Cold Document Lab runs measured 14-179 s (C19): 300 s covers the worst
+  // observed. A cold demo reset re-embeds the corpus (M71).
+  if (joinedPath === DOCUMENT_ANALYZE_ROUTE) return 300_000;
+  if (joinedPath === "v1/admin/reset") return 120_000;
+  return 12_000;
 }
 
 export const ADMIN_REQUIRED_DETAIL =
   "Administrator login required. Sign in on the Settings page with the admin password, then retry.";
 
-const PRIVILEGED_PREFIXES = ["v1/admin", "v1/approvals", "v1/redteam"];
+const PRIVILEGED_PREFIXES = ["v1/admin", "v1/approvals", "v1/redteam", "v1/policy/preview"];
+
+/**
+ * Routes usable without any session: liveness and the public decision demo
+ * on the homepage. Every other route needs an operator or admin session
+ * (M10): the proxy attaches a server-held key, so it must never become an
+ * anonymous read path into the audit trail.
+ */
+const PUBLIC_ROUTES = new Set(["GET health", "GET ready", "POST v1/check"]);
+
+export function isPublicRoute(method: string, joinedPath: string): boolean {
+  return PUBLIC_ROUTES.has(`${method.toUpperCase()} ${joinedPath}`);
+}
 
 /**
  * Exact method + route allowlist. No prefix matching: a request is forwarded
@@ -114,18 +153,18 @@ export function hasBadSegment(segments: string[]): boolean {
 }
 
 export function isPrivileged(joinedPath: string, method = "GET"): boolean {
-  // Reading the approval queue is a regular API-key route on the gateway;
-  // only deciding an approval needs the admin session + key.
-  if (method.toUpperCase() !== "POST" && joinedPath === "v1/approvals") return false;
+  // The approval queue (read and decide) and policy preview are admin-only
+  // on the gateway too (C6/M14), so the proxy attaches the admin key.
+  void method;
   return PRIVILEGED_PREFIXES.some(
     (prefix) => joinedPath === prefix || joinedPath.startsWith(`${prefix}/`),
   );
 }
 
 /**
- * Same-origin check for browser-issued mutations. Non-browser clients
- * (curl, tests) send no Origin/Referer and are allowed through; a present
- * Origin or Referer must match this server's own origin.
+ * Same-origin check for mutations. Origin (or Referer) must be present and
+ * match this server's own origin (M12): a request carrying neither is
+ * rejected, so SameSite=Lax is no longer the only line of defence.
  */
 /**
  * The public origin of this site. Behind a hosting proxy request.url carries
@@ -165,8 +204,12 @@ export function csrfFailure(request: Request): NextResponse | null {
     if (parsed.origin !== expected) {
       return NextResponse.json({ detail: "Cross-site request rejected." }, { status: 403 });
     }
+    return null;
   }
-  return null;
+  return NextResponse.json(
+    { detail: "Cross-site request rejected: Origin or Referer header required." },
+    { status: 403 },
+  );
 }
 
 /**
@@ -200,127 +243,95 @@ function adminPassword(): string {
   return process.env.ADMIN_PASSWORD || "";
 }
 
+function operatorPassword(): string {
+  return process.env.OPERATOR_PASSWORD || "";
+}
+
 export function adminPasswordConfigured(): boolean {
-  return adminPassword().length > 0;
+  return adminPassword().length >= MIN_PASSWORD_LENGTH;
+}
+
+/** Startup validation (instrumentation.ts): short passwords never work. */
+export function validateServerConfig(): string[] {
+  const errors: string[] = [];
+  for (const [name, value] of [
+    ["ADMIN_PASSWORD", adminPassword()],
+    ["OPERATOR_PASSWORD", operatorPassword()],
+  ]) {
+    if (value && value.length < MIN_PASSWORD_LENGTH) {
+      errors.push(`${name} must be at least ${MIN_PASSWORD_LENGTH} characters`);
+    }
+  }
+  if (process.env.NODE_ENV === "production" && !process.env.AGENTSHIELD_API_URL) {
+    errors.push("AGENTSHIELD_API_URL must be set in production (no loopback default)");
+  }
+  if (adminPassword() && adminPassword() === operatorPassword()) {
+    errors.push("OPERATOR_PASSWORD must differ from ADMIN_PASSWORD");
+  }
+  return errors;
+}
+
+function sameSecret(provided: string, expected: string): boolean {
+  if (!expected || expected.length < MIN_PASSWORD_LENGTH) return false;
+  const actual = createHash("sha256").update(provided, "utf8").digest();
+  const wanted = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(actual, wanted);
+}
+
+/** Which role a password grants, or null. */
+export function roleForPassword(provided: unknown): SessionRole | null {
+  if (typeof provided !== "string" || !provided) return null;
+  if (sameSecret(provided, adminPassword())) return "admin";
+  if (sameSecret(provided, operatorPassword())) return "operator";
+  return null;
 }
 
 export function passwordOk(provided: unknown): boolean {
-  const expected = adminPassword();
-  if (!expected || typeof provided !== "string" || !provided) return false;
-  const actual = createHash("sha256").update(provided, "utf8").digest();
-  const wanted = createHash("sha256").update(expected, "utf8").digest();
-  return actual.length === wanted.length && timingSafeEqual(actual, wanted);
+  return roleForPassword(provided) === "admin";
 }
 
-export function mintSessionToken(nowSec: number = Math.floor(Date.now() / 1000)): string {
-  const exp = nowSec + SESSION_TTL_SECONDS;
-  const body = String(exp);
-  const sig = createHmac("sha256", adminPassword()).update(`asg-admin.${body}`, "utf8").digest("hex");
-  return `${body}.${sig}`;
+export function startSession(role: SessionRole): string {
+  return createSession(role);
 }
 
+export function sessionFor(request: Request): SessionView | null {
+  return readSession(getSessionToken(request));
+}
+
+/** True only for a live ADMIN session (privileged routes). */
 export function verifySessionToken(token: string | null): boolean {
-  if (!token || !adminPasswordConfigured()) return false;
-  const match = /^(\d+)\.([0-9a-f]{64})$/.exec(token.trim());
-  if (!match) return false;
-  if (revokedTokens.has(match[2])) return false;
-  const exp = Number(match[1]);
-  if (!Number.isSafeInteger(exp) || exp * 1000 <= Date.now()) return false;
-  let expected: string;
-  try {
-    expected = createHmac("sha256", adminPassword()).update(`asg-admin.${match[1]}`, "utf8").digest("hex");
-  } catch {
-    return false;
-  }
-  const provided = Buffer.from(match[2], "utf8");
-  const wanted = Buffer.from(expected, "utf8");
-  return provided.length === wanted.length && timingSafeEqual(provided, wanted);
-}
-
-/**
- * Login attempt throttling. The gateway rate limiter does not see
- * this route (different server), so failed password guesses are capped
- * per client IP here: 10 failures per 10 minutes, then HTTP 429.
- * Single-instance memory only — see note on revokedTokens below.
- */
-const LOGIN_WINDOW_MS = 10 * 60 * 1000;
-const LOGIN_MAX_FAILURES = 10;
-const loginFailures = new Map<string, { windowStart: number; count: number }>();
-
-export function clientIp(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0].trim();
-    if (first) return first;
-  }
-  return "unknown";
-}
-
-function pruneLoginFailures(): void {
-  if (loginFailures.size <= 1024) return;
-  for (const key of loginFailures.keys()) {
-    loginFailures.delete(key);
-    if (loginFailures.size <= 1024) break;
-  }
-}
-
-export function loginThrottled(ip: string): boolean {
-  const now = Date.now();
-  const entry = loginFailures.get(ip);
-  if (!entry) return false;
-  if (now - entry.windowStart >= LOGIN_WINDOW_MS) {
-    loginFailures.delete(ip);
-    return false;
-  }
-  return entry.count >= LOGIN_MAX_FAILURES;
-}
-
-export function noteLoginFailure(ip: string): void {
-  const now = Date.now();
-  const entry = loginFailures.get(ip);
-  if (!entry || now - entry.windowStart >= LOGIN_WINDOW_MS) {
-    pruneLoginFailures();
-    loginFailures.set(ip, { windowStart: now, count: 1 });
-    return;
-  }
-  entry.count += 1;
-}
-
-export function noteLoginSuccess(ip: string): void {
-  loginFailures.delete(ip);
-}
-
-/**
- * Server-side session revocation. Logout clears the cookie, but the
- * bearer token itself stays valid until expiry (up to 8h), so a copied
- * token could otherwise be replayed. Revoked signatures are rejected
- * here until their embedded expiry passes.
- *
- * Single-instance memory only: with several server instances (or
- * serverless isolates) a logout on one instance does not propagate.
- * The 8h TTL still bounds replay, and theft requires cookie compromise
- * (HttpOnly + SameSite). A shared store would be needed for strict
- * multi-instance revocation.
- */
-const revokedTokens = new Map<string, number>();
-
-function pruneRevoked(nowSec: number): void {
-  for (const [sig, exp] of revokedTokens) {
-    if (exp <= nowSec) revokedTokens.delete(sig);
-  }
-  while (revokedTokens.size > 2048) {
-    const oldest = revokedTokens.keys().next();
-    if (oldest.done) break;
-    revokedTokens.delete(oldest.value);
-  }
+  return readSession(token)?.role === "admin";
 }
 
 export function revokeSessionToken(token: string | null): void {
-  if (!token) return;
-  const match = /^(\d+)\.([0-9a-f]{64})$/.exec(token.trim());
-  if (!match) return;
-  pruneRevoked(Math.floor(Date.now() / 1000));
-  revokedTokens.set(match[2], Number(match[1]));
+  destroySession(token);
+}
+
+/**
+ * Login throttling (M11). X-Forwarded-For is client-controlled, so it is
+ * used only when ASG_TRUST_PROXY_HEADERS=1 says a trusted proxy in front
+ * overwrites it; otherwise every failure counts against one global bucket
+ * (there is one admin account). Persisted in the session store.
+ */
+export function clientIp(request: Request): string {
+  if (process.env.ASG_TRUST_PROXY_HEADERS === "1") {
+    const forwarded = request.headers.get("x-forwarded-for");
+    const first = forwarded?.split(",").pop()?.trim();
+    if (first) return first;
+  }
+  return "global";
+}
+
+export function loginThrottled(bucket: string): boolean {
+  return storeLoginThrottled(bucket);
+}
+
+export function noteLoginFailure(bucket: string): void {
+  storeNoteLoginFailure(bucket);
+}
+
+export function noteLoginSuccess(bucket: string): void {
+  storeNoteLoginSuccess(bucket);
 }
 
 export function getSessionToken(request: Request): string | null {

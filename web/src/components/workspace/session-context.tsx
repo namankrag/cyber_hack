@@ -17,6 +17,7 @@ import {
 } from "@/lib/api/client";
 import { toApiFailure, type ApiFailure } from "@/lib/api/errors";
 import { useLiveData } from "@/lib/hooks/use-live-data";
+import { useRouter } from "next/navigation";
 
 export type SessionRole = "operator" | "admin";
 
@@ -65,6 +66,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [signInOpen, setSignInOpen] = useState(false);
   const [signOutOpen, setSignOutOpen] = useState(false);
   const pendingAction = useRef<(() => void) | null>(null);
+  const router = useRouter();
 
   // Destructure the live-data result so hook dependencies are stable,
   // plain identifiers instead of member expressions.
@@ -85,7 +87,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("focus", onFocus);
   }, [refreshLiveSession]);
 
-  const role: SessionRole = sessionData?.authenticated === true ? "admin" : "operator";
+  const role: SessionRole = sessionData?.role === "admin" ? "admin" : "operator";
 
   const signIn = useCallback(
     async (password: string) => {
@@ -110,8 +112,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } catch {
       // Logging out is best-effort: the cookie may already be gone.
     }
-    await refreshLiveSession();
-  }, [refreshLiveSession]);
+    // The server-side session is gone; the console needs a new sign-in.
+    router.replace("/login");
+    router.refresh();
+  }, [router]);
 
   const requireAdmin = useCallback(
     (action: () => void) => {

@@ -131,9 +131,14 @@ export function apiPost<T>(
 }
 
 export interface AdminSessionState {
+  /** True only for an ADMIN session. */
   authenticated: boolean;
+  signed_in?: boolean;
+  role?: "operator" | "admin" | null;
   expires_at: number | null;
+  idle_expires_at?: number | null;
   ttl_seconds: number;
+  idle_timeout_seconds?: number;
   mode: "password" | "unconfigured";
 }
 

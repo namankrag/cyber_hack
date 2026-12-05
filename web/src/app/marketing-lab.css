@@ -647,6 +647,8 @@
   background: var(--lime);
   box-shadow: 4px 4px 0 var(--ink);
   transform: rotate(2deg);
+  /* C20: decorative card overlaps the Run button; never intercept clicks. */
+  pointer-events: none;
 }
 
 .lab-float-card .mono-label {

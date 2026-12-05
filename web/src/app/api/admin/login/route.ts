@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   MAX_PROXY_BODY_BYTES,
+  MIN_PASSWORD_LENGTH,
   adminPasswordConfigured,
   buildSessionCookie,
   clientIp,
@@ -8,17 +9,19 @@ import {
   declaredBodyTooLarge,
   jsonContentFailure,
   loginThrottled,
-  mintSessionToken,
   noteLoginFailure,
   noteLoginSuccess,
-  passwordOk,
+  roleForPassword,
+  startSession,
 } from "@/app/api/_lib/proxy-auth";
 
 export const runtime = "nodejs";
 
 /**
- * Server-side admin login. Verifies ADMIN_PASSWORD and issues an httpOnly
- * signed session cookie. The gateway ADMIN_KEY is never sent to the browser.
+ * Server-side login. ADMIN_PASSWORD grants an admin session, the optional
+ * OPERATOR_PASSWORD a read-only operator session. Each login gets its own
+ * random token stored server-side (never a deterministic HMAC); gateway keys
+ * are never sent to the browser.
  */
 export async function POST(request: Request) {
   const csrf = csrfFailure(request);
@@ -42,7 +45,9 @@ export async function POST(request: Request) {
 
   if (!adminPasswordConfigured()) {
     return NextResponse.json(
-      { detail: "Admin password login is not configured on the server." },
+      {
+        detail: `Admin login is not configured: set ADMIN_PASSWORD (at least ${MIN_PASSWORD_LENGTH} characters) on the web server.`,
+      },
       { status: 503 },
     );
   }
@@ -55,21 +60,22 @@ export async function POST(request: Request) {
     return NextResponse.json({ detail: "Request body must be valid JSON." }, { status: 400 });
   }
 
-  const ip = clientIp(request);
-  if (loginThrottled(ip)) {
+  const bucket = clientIp(request);
+  if (loginThrottled(bucket)) {
     return NextResponse.json(
       { detail: "Too many failed sign-in attempts. Try again in a few minutes." },
       { status: 429 },
     );
   }
 
-  if (!passwordOk(password)) {
-    noteLoginFailure(ip);
-    return NextResponse.json({ detail: "Invalid admin password." }, { status: 401 });
+  const role = roleForPassword(password);
+  if (!role) {
+    noteLoginFailure(bucket);
+    return NextResponse.json({ detail: "Invalid password." }, { status: 401 });
   }
 
-  noteLoginSuccess(ip);
-  const response = NextResponse.json({ authenticated: true });
-  response.headers.set("Set-Cookie", buildSessionCookie(mintSessionToken()));
+  noteLoginSuccess(bucket);
+  const response = NextResponse.json({ authenticated: true, role });
+  response.headers.set("Set-Cookie", buildSessionCookie(startSession(role)));
   return response;
 }

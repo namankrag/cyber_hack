@@ -6,15 +6,15 @@ import {
   GATEWAY,
   csrfFailure,
   declaredBodyTooLarge,
-  getSessionToken,
   hasBadSegment,
   isPrivileged,
+  isPublicRoute,
+  sessionFor,
   jsonContentFailure,
   matchRoute,
   maxBodyBytesFor,
   rawPathHasEncodedTraversal,
   upstreamTimeoutMsFor,
-  verifySessionToken,
 } from "@/app/api/_lib/proxy-auth";
 
 export const runtime = "nodejs";
@@ -39,13 +39,23 @@ async function forward(request: Request, path: string[]) {
 
   const joined = path.join("/");
 
-  // Privileged gateway routes require a valid admin session (F1). The
-  // ADMIN_KEY is attached server-side only; it is never sent to the browser.
-  if (isPrivileged(joined, request.method) && !verifySessionToken(getSessionToken(request))) {
-    return NextResponse.json({ detail: ADMIN_REQUIRED_DETAIL }, { status: 401 });
+  // Every non-public route needs a session (M10); privileged routes need an
+  // ADMIN session (F1). Keys are attached server-side only, never sent to
+  // the browser, so the proxy must not be an anonymous read path.
+  const privileged = isPrivileged(joined, request.method);
+  if (!isPublicRoute(method, joined)) {
+    const session = sessionFor(request);
+    if (!session) {
+      return NextResponse.json(
+        { detail: "Sign in required. Open /login (operator or admin password)." },
+        { status: 401 },
+      );
+    }
+    if (privileged && session.role !== "admin") {
+      return NextResponse.json({ detail: ADMIN_REQUIRED_DETAIL }, { status: 403 });
+    }
   }
 
-  const privileged = isPrivileged(joined, request.method);
   const key = privileged ? ADMIN_KEY || API_KEY : API_KEY;
 
   // Declared-size pre-check so an oversized body is rejected before buffering.

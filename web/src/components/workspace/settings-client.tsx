@@ -186,6 +186,7 @@ export function SettingsClient() {
     signOut: contextSignOut,
     refresh: refreshContextSession,
     sessionLoading,
+    mode,
   } = useSession();
   const health = useLiveData<HealthResponse>("/health", { intervalMs: 20_000 });
   const ready = useLiveData<ReadyResponse>("/ready", { intervalMs: 20_000 });
@@ -211,10 +212,29 @@ export function SettingsClient() {
       });
       return;
     }
+    if (mode === "unconfigured") {
+      setSessionFailure({
+        kind: "unknown",
+        status: null,
+        message:
+          "Admin login is not configured — set ADMIN_PASSWORD (16+ characters) on the web server.",
+      });
+      return;
+    }
     setSigningIn(true);
     try {
-      await contextSignIn(password);
+      // signIn() reports failure in its return value instead of throwing
+      // (M76): check it, or a wrong password fails silently.
+      const result = await contextSignIn(password);
       setPassword("");
+      if (!result.ok) {
+        setSessionFailure(
+          result.failure.status === 401
+            ? { ...result.failure, message: "Invalid admin password." }
+            : result.failure,
+        );
+        return;
+      }
       await adminProbe.refresh();
     } catch (error) {
       setSessionFailure(toApiFailure(error));

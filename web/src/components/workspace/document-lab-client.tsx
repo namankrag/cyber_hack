@@ -45,7 +45,8 @@ import {
 
 const ACCEPT = ".pdf,.txt,.md,.html,.htm,.eml,.csv,.json,.log,.xml";
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
-const ANALYZE_TIMEOUT_MS = 70_000;
+// C19: matches the proxy budget (300 s) for a cold model load on first run.
+const ANALYZE_TIMEOUT_MS = 300_000;
 
 const SAMPLE_PDFS = [
   { href: "/samples/poisoned_vendor_report.pdf", label: "Poisoned vendor report", note: "hidden data-exfiltration order" },
@@ -257,7 +258,7 @@ export function DocumentLabClient() {
               <li className={cn(slow && "is-active")}>
                 {slow ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <span className="ws-doclab-dot" />}
                 Root-cause fix · if anything is blocked: exploit-proving, patching and verifying the targeted
-                code (the first run takes a few seconds; later runs reuse the verified result)
+                code (the first run can take a few minutes while the model loads; later runs reuse the verified result)
               </li>
             </ol>
           </CardBody>
