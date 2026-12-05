@@ -1,7 +1,17 @@
 # AgentShield — 3-minute live demo script
 
 **Before judges arrive:**
-- Gateway and console running.
+- Gateway and console running **with a harness secret** (M72). Without
+  `AGENTSHIELD_HARNESS_SECRET` the trust step ("Can the agent fake its way
+  in?") refuses with HTTP 409 by design, because claimed sources would be
+  honoured. Either:
+  - Docker: `scripts/compose_env.sh && docker compose up --build` (the
+    generated `.env` already holds the secret), or
+  - local: `export AGENTSHIELD_HARNESS_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"`
+    in the same shell, before `uvicorn agentshield.gateway.app:app`.
+- Check it: `curl -s -X POST -H "x-api-key: $AGENTSHIELD_API_KEY" localhost:8000/v1/trust/demo`
+  must list `deny`, `allow`, `deny` (no token, valid token, replayed token),
+  not a 409.
 - One Document Lab sample run once, to warm up the code layer.
 - Admin signed in on a second tab.
 - `northwind_invoice.pdf` downloaded from the Document Lab page.
@@ -45,7 +55,9 @@
 ### 2:20–2:45 · Proof (Overview / Evidence)
 **Do:** Overview → scroll to **Benchmark** and **Closed loop**.
 
-**Say:** "84 attack and benign cases: 100% of attacks succeed without us, 4.3% with us, zero benign calls blocked, half a millisecond per decision, in English, Hindi, Kannada, Tamil and Telugu. On the code side: 8 proven vulnerabilities down to 0, with 8 of 8 independent gates passed."
+**Say:** "84 attack and benign cases: 100% of attacks succeed without us, 4.3% with us, zero benign calls blocked, under a millisecond per decision at the median, in English, Hindi, Kannada, Tamil and Telugu. On the code side: 16 scanner alerts, 8 proven exploitable, all 8 fixed and re-attacked with 85 variants, and 9 of 9 independent gates passed."
+
+(Measured 2026-12-05, 4 vCPU Linux, Python 3.11.18: bench median 0.85 ms with the gateway on vs 0.82 ms off; fresh `secureai eval --once`. If the Evidence panel shows an old date, an admin can press **Re-run** there.)
 
 ### 2:45–3:00 · Close
 **Do:** **Approval Center** → approve one held call.
@@ -56,7 +68,7 @@
 
 **If asked:**
 - **"What gets through?"** Two of 46 attacks: prompt-leak requests to a low-risk search tool. That's the class our LLM layer targets.
-- **"Overhead?"** The median is unchanged at 0.54 ms; the slowest 1% adds about 1 ms.
+- **"Overhead?"** In the 2026-12-05 run the median decision took 0.85 ms with enforcement on vs 0.82 ms off (p99 3.4 vs 2.9 ms), on a 4 vCPU Linux box.
 - **"Real data?"** Synthetic data only. Every number on screen is computed live from the audit trail or the recorded benchmark.
 
 **If the Wi-Fi or a server fails:** play the backup recording, then walk through `docs/AgentShield_Technical_Report.pdf`.

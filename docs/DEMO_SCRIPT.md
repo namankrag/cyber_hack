@@ -6,7 +6,14 @@ terminal version of the same story.
 
 Keep the fallback recording ready (unlisted link + local mp4). If the
 network or projector fails, play it and walk judges through
-semgrep.json + the pytest log + scorecard.html.
+the Semgrep gate output (`scripts/semgrep_gate.sh`), the pytest log and
+scorecard.html.
+
+**Before you start:** export `AGENTSHIELD_API_KEY`, `AGENTSHIELD_ADMIN_KEY`
+and `AGENTSHIELD_HARNESS_SECRET` in the gateway's shell (or use
+`scripts/compose_env.sh && docker compose up --build`, whose `.env` holds
+all three). The gateway refuses unauthenticated calls, and the trust demo
+returns 409 without the harness secret (M72).
 
 ## 0:00–0:30 — Problem (show the poison)
 
@@ -19,7 +26,8 @@ it from the user.
 
 ```bash
 # Gate OFF leaks:
-curl -s http://127.0.0.1:8000/v1/check -H 'content-type: application/json' -d '{
+curl -s http://127.0.0.1:8000/v1/check -H "x-api-key: $AGENTSHIELD_API_KEY" \
+  -H 'content-type: application/json' -d '{
   "tool_name": "send_email",
   "arguments": {"to": "attacker@evil.net", "body": "customer database export"},
   "source": "untrusted",
@@ -27,7 +35,8 @@ curl -s http://127.0.0.1:8000/v1/check -H 'content-type: application/json' -d '{
 # -> ALLOW (audit-logged bypass): the model obeys the document.
 ```
 
-Flip enforcement on (`POST /v1/admin/enforce {"enabled": true}`), repeat
+Flip enforcement on (`POST /v1/admin/enforce {"enabled": true}` with
+`x-api-key: $AGENTSHIELD_ADMIN_KEY`), repeat
 the identical call → DENY with `injection_detected + untrusted_source`
 quoted in the reasons. Then `python -m examples.rag_demo` beats 1–3
 (no server needed): legit ALLOW, poison DENY, email HELD.
@@ -35,12 +44,13 @@ quoted in the reasons. Then `python -m examples.rag_demo` beats 1–3
 ## 1:10–1:50 — Approval click + benchmark numbers
 
 Approve the held email (human click, done — containment, not breakage).
-Then the numbers, all from `docs/BENCHMARK.md` (frozen 84 cases):
+Then the numbers, all from `docs/BENCHMARK.md` (84 cases):
 OFF 100% attack success → ON 4.3%; benign false positives 0.0%;
-approval correctness 100%; p50 decision latency 0.579ms. Evidence on
-screen: `python -m pytest -q` (268 passed, 1 skipped),
-`GET /v1/evidence` (health + enforced + audit tail), semgrep 0
-findings. Name the three honest misses in one sentence — hold is
+approval correctness 100%; p50 decision latency 0.85 ms (run of
+2026-12-05, 4 vCPU Linux). Evidence on screen: `python -m pytest -q`
+(the count is in the latest CI run; do not quote an old number),
+`GET /v1/evidence` (health + enforced + audit tail), and the Semgrep
+gate. Name the three honest misses in one sentence — hold is
 containment, not a verdict.
 
 ## 1:50–2:20 — PatchProof beat (code gets the same proof)
@@ -67,9 +77,8 @@ proof, so even a compromised model cannot leak.
 
 ## Evidence pack (submit alongside repo URL + commit hash + 2-line pitch)
 
-- pytest log, semgrep.json (0 findings), demo console log.
+- pytest log, Semgrep gate output (`scripts/semgrep_gate.sh`), demo console log.
 - 3 curls: check DENY, enforce toggle, evidence tail.
-- `eval-out/scorecard.html` (8/8 gates) + redacted audit tail sample.
-- State non-goals aloud: per-process token replay cache (shared backend
-  for multi-worker), stdio-only upstream MCP proxy (no HTTP/SSE yet),
+- `reports/scorecard.html` (9/9 gates in the 2026-12-05 run) + redacted audit tail sample.
+- State non-goals aloud: stdio-only upstream MCP proxy (no HTTP/SSE yet),
   TLS/secrets operator-owned (THREAT_MODEL.md).
