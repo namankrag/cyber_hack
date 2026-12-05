@@ -1,6 +1,8 @@
 """Console policy editing: preview is side-effect free, publish is admin-only,
 guarded (pin, stale base, validation), versioned, hot-reloaded, reversible."""
 import importlib
+
+from conftest import dev_headers
 import os
 import re
 import shutil
@@ -28,8 +30,9 @@ def _client(tmp_path, monkeypatch, harness_secret=None, pin=None):
     if pin:
         monkeypatch.setenv("AGENTSHIELD_POLICY_SHA256", pin)
     import agentshield.gateway.app as appmod
+    _hdrs = dev_headers(monkeypatch)
     importlib.reload(appmod)
-    return TestClient(appmod.app), policy
+    return TestClient(appmod.app, headers=_hdrs), policy
 
 
 def _allow_transfers(text: str) -> str:
@@ -41,20 +44,20 @@ def _allow_transfers(text: str) -> str:
 def test_preview_is_side_effect_free_and_shows_impact(tmp_path, monkeypatch):
     client, policy = _client(tmp_path, monkeypatch)
     original = policy.read_text()
-    body = client.post("/v1/policy/preview", headers=KEY, json={"yaml": _allow_transfers(original)}).json()
+    body = client.post("/v1/policy/preview", headers=ADMIN, json={"yaml": _allow_transfers(original)}).json()
     assert body["valid"] is True and body["cases"] > 0
     assert any(c["tool"] == "transfer_funds" for c in body["changed"])
     assert "-    allow: false" in body["diff"] and "+    allow: true" in body["diff"]
     assert policy.read_text() == original
     assert client.get("/v1/audit?limit=5", headers=KEY).json()["entries"] == []
-    same = client.post("/v1/policy/preview", headers=KEY, json={"yaml": original}).json()
+    same = client.post("/v1/policy/preview", headers=ADMIN, json={"yaml": original}).json()
     assert same["identical"] is True and same["changed"] == []
 
 
 def test_preview_rejects_invalid_drafts(tmp_path, monkeypatch):
     client, _ = _client(tmp_path, monkeypatch)
     for draft in ["tools: [", "tools:\n  send_email:\n    sensitivity: extreme\n", ""]:
-        assert client.post("/v1/policy/preview", headers=KEY, json={"yaml": draft}).status_code == 400
+        assert client.post("/v1/policy/preview", headers=ADMIN, json={"yaml": draft}).status_code == 400
 
 
 def test_publish_needs_the_admin_key(tmp_path, monkeypatch):

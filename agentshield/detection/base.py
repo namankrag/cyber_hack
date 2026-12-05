@@ -36,8 +36,9 @@ def build_detectors(config) -> list[Detector]:
 
             detectors.append(HeuristicDetector(threshold=config.injection_threshold))
         elif name == "llm":
-            from .llm_detector import LLMDetector
+            from .llm_detector import LLMDetector, validate_provider
 
+            validate_provider(config.llm_provider)
             detectors.append(
                 LLMDetector(
                     provider=config.llm_provider,

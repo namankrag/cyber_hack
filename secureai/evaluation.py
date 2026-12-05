@@ -55,6 +55,9 @@ def _run_runtime_dataset(threshold: float) -> list[dict]:
     from agentshield.models import ToolCall, TrustLevel
 
     trust = {"user": TrustLevel.USER, "untrusted": TrustLevel.UNTRUSTED}
+    import agentshield.config as _config_module
+
+    _config_module._load_dotenv()  # same .env handling as the gateway (M22)
     with tempfile.TemporaryDirectory(prefix="secureai-eval-audit-") as audit_dir:
         shield = AgentShield(Config(
             detectors=["heuristic"],
@@ -232,13 +235,19 @@ def _run_code_dataset() -> tuple[list[dict], float, list[dict]]:
     return outcomes, round(elapsed_ms, 3), funnels
 
 
-def evaluate_once(threshold: float = 0.5, max_iters: int = 8) -> dict:
+def evaluate_once(threshold: float = 0.5, max_iters: int = 8,
+                  progress=None) -> dict:
     """Run one labeled dataset pass, remediation loop, and independent grading."""
     if not 0.0 <= threshold <= 1.0:
         raise ValueError("threshold must be between 0 and 1")
+    say = progress or (lambda _msg: None)
+    say("eval 1/4: runtime dataset through AgentShield")
     runtime = _run_runtime_dataset(threshold)
+    say("eval 2/4: PatchProof find/prove/patch/verify on VulnBank + ShopAPI")
     code, pipeline_ms, fixtures = _run_code_dataset()
+    say("eval 3/4: closed remediation loop")
     loop = run_remediation_loop(max_iters=max_iters).to_dict()
+    say("eval 4/4: independent grader (re-runs exploits and patches)")
     raw = {"runtime_scenarios": runtime, "code_cases": code,
            "code_fixtures": fixtures, "loop": loop}
     report = {
@@ -266,12 +275,14 @@ def evaluate_once(threshold: float = 0.5, max_iters: int = 8) -> dict:
 
 
 def evaluate_tuned(max_iters: int = 8,
-                   thresholds: tuple[float, ...] = (0.35, 0.4, 0.45, 0.5, 0.55, 0.6)) -> dict:
+                   thresholds: tuple[float, ...] = (0.35, 0.4, 0.45, 0.5, 0.55, 0.6),
+                   progress=None) -> dict:
     """Try a bounded threshold search and keep the first passing scorecard."""
     search = []
     selected = None
     for threshold in thresholds:
-        candidate = evaluate_once(threshold=threshold, max_iters=max_iters)
+        candidate = evaluate_once(threshold=threshold, max_iters=max_iters,
+                                  progress=progress)
         search.append({
             "threshold": threshold,
             "passed": candidate["grading"]["passed"],
@@ -365,11 +376,14 @@ def scorecard_html(report: dict) -> str:
 </body></html>"""
 
 
-def write_scorecard(report: dict, out_dir: str | Path = ".") -> tuple[Path, Path]:
+def write_scorecard(report: dict, out_dir: str | Path = "reports") -> tuple[Path, Path]:
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
     json_path = directory / "scorecard.json"
     html_path = directory / "scorecard.html"
+    from patchproof.redact import redact_obj  # M18: reports never carry secrets
+
+    report = redact_obj(report)
     json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     html_path.write_text(scorecard_html(report), encoding="utf-8")
     return json_path, html_path

@@ -10,6 +10,8 @@ import html
 import json
 from pathlib import Path
 
+from .redact import redact_obj, redact_text
+
 from .pipeline import PipelineResult
 
 _BADGE = {
@@ -85,12 +87,12 @@ def to_dict(result: PipelineResult) -> dict:
 
 
 def write_json(result: PipelineResult, path: str | Path) -> None:
-    Path(path).write_text(json.dumps(to_dict(result), indent=2),
+    Path(path).write_text(json.dumps(redact_obj(to_dict(result)), indent=2),
                            encoding="utf-8")
 
 
 def write_html(result: PipelineResult, path: str | Path) -> None:
-    d = to_dict(result)
+    d = redact_obj(to_dict(result))
     rows = []
     for it in d["issues"]:
         color, bg = _BADGE.get(it["status"], ("#334155", "#f1f5f9"))
@@ -200,7 +202,7 @@ def write_html(result: PipelineResult, path: str | Path) -> None:
 <footer>Every finding above is confirmed by an executable exploit before it is acted on, and every accepted
 fix is proven to block that exploit while the regression suite stays green. Synthetic data only.</footer>
 </body></html>"""
-    Path(path).write_text(doc, encoding="utf-8")
+    Path(path).write_text(redact_text(doc), encoding="utf-8")
 
 
 # --------------------------------------------------------------------------
@@ -252,9 +254,15 @@ def to_sarif(result: PipelineResult) -> dict:
         sarif_results.append({
             "ruleId": f.rule_id,
             "ruleIndex": rule_index[f.rule_id],
-            "level": _SEVERITY_TO_SARIF_LEVEL.get(f.severity.value, "warning"),
+            # M23: unconfirmed findings (incl. planted decoys) are notes,
+            # never error-level results, and say so in the message.
+            "level": (_SEVERITY_TO_SARIF_LEVEL.get(f.severity.value, "warning")
+                      if it.confirmed else "note"),
             "message": {
-                "text": (f"{it.status}: {f.title} "
+                "text": (("" if it.confirmed else
+                          ("UNCONFIRMED (decoy) - " if f.rule_id.endswith("-decoy")
+                           else "UNCONFIRMED (likely false positive) - "))
+                         + f"{it.status}: {f.title} "
                          f"({f.cwe}, severity {f.severity.value}). "
                          f"{it.exploit_evidence or ''}").strip(),
             },
@@ -272,6 +280,7 @@ def to_sarif(result: PipelineResult) -> dict:
                 "severity": f.severity.value,
                 "severity_rationale": f.severity_rationale,
                 "confirmed": it.confirmed,
+                "decoy": f.rule_id.endswith("-decoy"),
                 "patch_status": it.status,
                 "patch_accepted": bool(v and v.accepted),
                 "exploit_blocked_after": (not v.patched_exploited) if v else None,
@@ -367,7 +376,7 @@ def validate_sarif(doc: dict) -> list[str]:
 
 
 def write_sarif(result: PipelineResult, path: str | Path) -> None:
-    Path(path).write_text(json.dumps(to_sarif(result), indent=2),
+    Path(path).write_text(json.dumps(redact_obj(to_sarif(result)), indent=2),
                            encoding="utf-8")
 
 

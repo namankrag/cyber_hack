@@ -547,6 +547,19 @@ def scan_text(source: str, filename: str = "<memory>") -> list[Finding]:
     return findings
 
 
+ENGINES = ("ast", "semgrep", "both", "auto")
+#: Engine-degradation notes from the most recent scan() (M56), so callers
+#: can record them in their output instead of silently running AST-only.
+LAST_SCAN_WARNINGS: list[str] = []
+
+
+def _warn(message: str) -> None:
+    import sys
+
+    LAST_SCAN_WARNINGS.append(message)
+    print(f"WARNING: {message}", file=sys.stderr)
+
+
 def scan(path: str | Path, engine: str = "auto") -> list[Finding]:
     """Scan with the chosen engine.
 
@@ -557,9 +570,18 @@ def scan(path: str | Path, engine: str = "auto") -> list[Finding]:
     """
     from . import semgrep_adapter
 
+    LAST_SCAN_WARNINGS.clear()
+    if engine not in ENGINES:
+        # C17: an unknown engine used to return [] (a silent clean bill).
+        raise ValueError(f"unknown engine {engine!r}; valid: {', '.join(ENGINES)}")
     path = Path(path)
     if engine == "auto":
-        engine = "both" if semgrep_adapter.available() else "ast"
+        if semgrep_adapter.available():
+            engine = "both"
+        else:
+            _warn("engine 'auto': Semgrep is not installed, running the AST "
+                  "engine only")
+            engine = "ast"
 
     findings: list[Finding] = []
     if engine in ("ast", "both"):
@@ -567,11 +589,12 @@ def scan(path: str | Path, engine: str = "auto") -> list[Finding]:
     if engine in ("semgrep", "both"):
         try:
             findings += semgrep_adapter.scan_file(path)
-        except Exception:
-            # Semgrep unavailable/broken in this env (e.g. mcp version clash).
-            # "both"/"auto" degrade to AST; "semgrep" alone re-raises.
+        except Exception as exc:
+            # "semgrep" alone re-raises; "both" degrades to AST LOUDLY (M56).
             if engine == "semgrep":
                 raise
+            _warn(f"engine 'both': Semgrep failed ({exc}); results are "
+                  "AST-only")
 
     # De-duplicate: the same weakness seen by both engines is one finding.
     # The AST finding wins so the request shape (route/method/param/sink)

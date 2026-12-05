@@ -5,6 +5,8 @@ X-Trace-Id / X-Parent-Id headers) and the MCP gateway (`_agentshield` tag),
 written to every audit record, and bound into the approval args hash.
 """
 import importlib
+
+from conftest import dev_headers
 import os
 
 import anyio
@@ -92,8 +94,9 @@ def _client(tmp_path, monkeypatch, secret=None):
     monkeypatch.setenv("AGENTSHIELD_AUDIT_PATH",
                        os.path.join(str(tmp_path), "audit.jsonl"))
     import agentshield.gateway.app as appmod
+    _hdrs = dev_headers(monkeypatch)
     importlib.reload(appmod)
-    return TestClient(appmod.app)
+    return TestClient(appmod.app, headers=_hdrs)
 
 
 def test_gateway_propagates_trace_ids(tmp_path, monkeypatch):

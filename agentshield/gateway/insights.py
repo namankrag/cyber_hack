@@ -163,7 +163,7 @@ def metrics(shield: AgentShield, window: str = "24h", limit: int = 500) -> dict:
 
     decisions = Counter(str(e.get("decision", "")).lower() for e in scoped)
     threat_events = [e for e in scoped if _entry_threats(e)]
-    pending = len(ApprovalQueue(shield.audit).pending())
+    pending = len(shield.approvals.pending())
 
     totals = {
         "evaluated": len(scoped),
@@ -371,7 +371,7 @@ def threats(shield: AgentShield, limit: int = 500) -> dict:
 # ---------------------------------------------------------------------------
 def approvals(shield: AgentShield, limit: int = 500) -> dict:
     entries = shield.audit.tail(limit)
-    queue = ApprovalQueue(shield.audit)
+    queue = shield.approvals
     pending = queue.pending()
     for hold in pending:
         if not hold.get("args_hash"):

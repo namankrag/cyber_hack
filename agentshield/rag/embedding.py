@@ -84,7 +84,19 @@ def make_embedding_function():
     Default is the offline embedder (no download). AGENTSHIELD_RAG_EMBEDDING set
     to "onnx"/"default"/"model" selects Chroma's model-based default instead.
     """
-    choice = os.getenv("AGENTSHIELD_RAG_EMBEDDING", "offline").strip().lower()
+    choice = embedding_choice()
     if choice in ("onnx", "default", "model", "chroma"):
         return None  # Chroma uses its built-in default embedding function
     return OfflineEmbeddingFunction()
+
+
+_VALID_CHOICES = ("offline", "onnx", "default", "model", "chroma")
+
+
+def embedding_choice() -> str:
+    """Validated AGENTSHIELD_RAG_EMBEDDING; a typo fails loudly (M36)."""
+    choice = (os.getenv("AGENTSHIELD_RAG_EMBEDDING", "offline") or "offline").strip().lower()
+    if choice not in _VALID_CHOICES:
+        raise ValueError(f"AGENTSHIELD_RAG_EMBEDDING={choice!r} is not one of "
+                         f"{', '.join(_VALID_CHOICES)}")
+    return choice

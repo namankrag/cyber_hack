@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import secrets
 import sqlite3
 import tempfile
 
@@ -28,8 +29,10 @@ from flask import Flask, jsonify, request
 _SEED_USERS = [
     # id, username, password, role
     (1, "alice", "alice-pw", "user"),
-    (2, "bob", "bob-pw", "user"),
-    (3, "admin", "admin-pw", "admin"),
+    # Non-demo accounts get strong per-process passwords (M16); alice's is
+    # a fixed synthetic value the PatchProof regression login check uses.
+    (2, "bob", secrets.token_urlsafe(18), "user"),
+    (3, "admin", secrets.token_urlsafe(18), "admin"),
 ]
 _SEED_ACCOUNTS = [
     # id, owner_id, balance, note

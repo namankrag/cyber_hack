@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import os
 import pickle
+import secrets
 import sqlite3
 
 from fastapi import FastAPI, Request
@@ -29,9 +30,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 
-# VULN[secret]: CWE-798 — a live credential sitting in source. Anyone who can
-# read this file can call the admin endpoint. (Synthetic value, local only.)
-ADMIN_API_KEY = "sk-shop-synthetic-9f3a7c2e"
+# VULN[secret]: CWE-798 — a credential sitting in source. Anyone who can
+# read this file can call the admin endpoint. PLANTED FIXTURE: the value is
+# an obvious placeholder, not a real key (M16), but the flaw is the same.
+ADMIN_API_KEY = "fake-planted-cwe798-not-a-real-key"
 
 
 # --------------------------------------------------------------------------
@@ -40,8 +42,10 @@ ADMIN_API_KEY = "sk-shop-synthetic-9f3a7c2e"
 _SEED_USERS = [
     # id, username, password, role
     (1, "alice", "alice-pw", "user"),
-    (2, "bob", "bob-pw", "user"),
-    (3, "admin", "admin-pw", "admin"),
+    # Non-demo accounts get strong per-process passwords (M16); alice's is
+    # a fixed synthetic value the PatchProof regression login check uses.
+    (2, "bob", secrets.token_urlsafe(18), "user"),
+    (3, "admin", secrets.token_urlsafe(18), "admin"),
 ]
 _SEED_PRODUCTS = [
     # sku, name, price

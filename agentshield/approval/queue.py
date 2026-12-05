@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import Any
@@ -95,19 +97,80 @@ class InMemoryApprovalStore(ApprovalStore):
             return [dict(e) for e in self._entries[-max(0, window):]]
 
 
+#: Hold lifetime in seconds. A hold older than this is EXPIRED: it is no
+#: longer pending, cannot be approved, and is reported as expired (never
+#: silently dropped).
+APPROVAL_TTL_ENV = "AGENTSHIELD_APPROVAL_TTL_S"
+_DEFAULT_APPROVAL_TTL_S = 3600.0
+#: How many approval-file lines are read per lookup. Holds expire after the
+#: TTL, so this only has to cover one TTL window of holds.
+_APPROVAL_FILE_WINDOW = 20000
+
+
+def approval_ttl_s() -> float:
+    raw = os.getenv(APPROVAL_TTL_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_APPROVAL_TTL_S
+    try:
+        ttl = float(raw)
+    except ValueError:
+        raise ValueError(f"{APPROVAL_TTL_ENV}={raw!r} is not a number of seconds") from None
+    if ttl <= 0:
+        raise ValueError(f"{APPROVAL_TTL_ENV} must be > 0 seconds, got {raw!r}")
+    return ttl
+
+
+def _ts_epoch(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            pass
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
+def hold_expires_at(hold: dict, ttl: float | None = None) -> float | None:
+    """Epoch seconds when a hold expires; None if its timestamp is unreadable."""
+    ts = _ts_epoch(hold.get("ts"))
+    return None if ts is None else ts + (ttl if ttl is not None else approval_ttl_s())
+
+
+def hold_expired(hold: dict, now: float | None = None) -> bool:
+    exp = hold_expires_at(hold)
+    # Unreadable timestamp -> expired: an undatable hold must not stay approvable.
+    return exp is None or (now if now is not None else time.time()) >= exp
+
+
 class AuditLogApprovalStore(ApprovalStore):
-    """The historical default: entries live in the JSONL audit trail."""
+    """Default store: a dedicated approvals JSONL next to the audit log.
+
+    Holds and decisions are persisted in ``audit.approvals_path``, separate
+    from the audit tail, so a hold can never fall out of a bounded audit
+    window (it expires visibly after the TTL instead). Decisions are also
+    appended to the audit trail itself so every human verdict is audited.
+    """
 
     def __init__(self, audit: AuditLog) -> None:
         self.audit = audit
 
     def append(self, entry: dict) -> None:
+        line = json.dumps(dict(entry), default=str) + "\n"
         with self.audit._lock:
-            with self.audit.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(dict(entry), default=str) + "\n")
+            with self.audit.approvals_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        self.audit.append_raw(dict(entry))
 
     def read(self, window: int = 500) -> list[dict]:
-        return self.audit.tail(window)
+        return self.audit.read_approvals(max(window, _APPROVAL_FILE_WINDOW))
 
 
 class RedisApprovalStore(ApprovalStore):
@@ -301,10 +364,16 @@ class PostgresApprovalStore(ApprovalStore):
 
 
 def _redis_approval_max(default: int = _DEFAULT_REDIS_APPROVAL_MAX) -> int:
-    try:
-        return max(1, int(os.getenv(REDIS_APPROVAL_MAX_ENV, "") or default))
-    except ValueError:
+    raw = (os.getenv(REDIS_APPROVAL_MAX_ENV) or "").strip()
+    if not raw:
         return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{REDIS_APPROVAL_MAX_ENV}={raw!r} is not an integer") from None  # M36
+    if value < 1:
+        raise ValueError(f"{REDIS_APPROVAL_MAX_ENV} must be >= 1, got {value}")
+    return value
 
 
 def approval_store_from_env(audit: AuditLog | None = None,
@@ -387,7 +456,11 @@ class ApprovalQueue:
         """
         merged: dict[Any, dict] = {}
         extras: list[dict] = []
-        for entry in (list(self.audit.tail(self.window))
+        # Holds are persisted in the dedicated approvals file by the audit
+        # log itself; the audit tail is only consulted for holds recorded
+        # before that file existed.
+        holds = self.audit.read_approvals(_APPROVAL_FILE_WINDOW)
+        for entry in (holds + list(self.audit.tail(self.window))
                       + list(self.store.read(self.window))):
             cid = entry.get("call_id")
             if cid is None:
@@ -396,7 +469,7 @@ class ApprovalQueue:
                 merged[cid] = entry
         return list(merged.values()) + extras
 
-    def pending(self) -> list[dict]:
+    def _undecided_holds(self) -> list[dict]:
         entries = self._entries()
         decided = {e.get("approval_of") for e in entries
                    if self._approval_valid(e, entries)}
@@ -411,13 +484,30 @@ class ApprovalQueue:
             out.append(e)
         return out
 
+    def pending(self) -> list[dict]:
+        """Undecided, unexpired holds; each carries its ``expires_at``."""
+        now = time.time()
+        out = []
+        for e in self._undecided_holds():
+            if hold_expired(e, now):
+                continue
+            out.append({**e, "expires_at": hold_expires_at(e)})
+        return out
+
+    def expired(self) -> list[dict]:
+        """Undecided holds whose TTL ran out (reported, never silently dropped)."""
+        now = time.time()
+        return [{**e, "expires_at": hold_expires_at(e), "expired": True}
+                for e in self._undecided_holds() if hold_expired(e, now)]
+
     def _find_original(self, call_id: str) -> dict:
         for e in self._entries():
             if e.get("call_id") == call_id and not e.get("approval_of"):
                 return e
         raise ValueError(f"no such held call: {call_id}")
 
-    def decide(self, call_id: str, verdict: str, approver: str = "human") -> dict:
+    def decide(self, call_id: str, verdict: str, approver: str = "human",
+               note: str | None = None) -> dict:
         """Record approve/deny for a held call. One live decision per call:
         a consumed (single-use spent) approval returns the hold to pending
         so a repeat execution needs a fresh human decision."""
@@ -426,6 +516,8 @@ class ApprovalQueue:
         original = self._find_original(call_id)
         if original.get("decision") != Decision.REQUIRE_APPROVAL.value:
             raise ValueError(f"call {call_id} is not held for approval")
+        if hold_expired(original):
+            raise ValueError(f"call {call_id} hold expired; re-send the call for a fresh hold")
         entries = self._entries()
         if any(e.get("approval_of") == original.get("call_id")
                and self._approval_valid(e, entries) for e in entries):
@@ -442,7 +534,8 @@ class ApprovalQueue:
             "fail_closed": False,
             "reasons": original.get("reasons", []),
             "detections": [],
-            "metadata": {"approver": approver},
+            "metadata": ({"approver": approver, "note": note[:200]} if note
+                         else {"approver": approver}),
             "approval_of": call_id,
             "args_hash": args_hash(original.get("tool", ""),
                                    original.get("arguments", {}),
@@ -454,22 +547,40 @@ class ApprovalQueue:
         self.store.append(entry)
         return entry
 
-    def authorized(self, shield: AgentShield, call: ToolCall) -> tuple[bool, str]:
-        """True only if a fresh check passes AND an identical approval exists."""
-        fresh = shield.check(call)
-        if fresh.decision is Decision.DENY:
-            return False, "fresh check denies: execution refused"
+    def consume_matching(self, call: ToolCall) -> bool:
+        """Spend a valid, unexpired human approval for these exact arguments.
+
+        True only when one existed (it is consumed: single use). Called by
+        AgentShield.check on a REQUIRE_APPROVAL verdict, so the gateway,
+        guard() and the MCP middleware all honour approvals the same way.
+        """
         wanted = args_hash(call.tool_name, call.arguments, call.metadata,
-                         call.trace_id, call.parent_id)
+                           call.trace_id, call.parent_id)
         entries = self._entries()
+        holds = self._holds_by_id(entries)
         for e in entries:
             if (e.get("approval_of") and e.get("approval") == "approve"
                     and e.get("args_hash") == wanted
-                    and self._approval_valid(e, entries)):
-                if fresh.decision is Decision.ALLOW:
-                    return True, "fresh check allows"
+                    and self._approval_valid(e, entries)
+                    and not hold_expired(holds.get(e.get("approval_of"), {}))):
                 self._consume(e)
+                return True
+        return False
+
+    def authorized(self, shield: AgentShield, call: ToolCall) -> tuple[bool, str]:
+        """True only if a fresh check passes AND an identical approval exists.
+
+        The fresh check itself consumes a matching approval (see
+        AgentShield.check), so a fresh DENY still refuses and each approval
+        authorizes exactly one execution.
+        """
+        fresh = shield.check(call, approvals=self)
+        if fresh.decision is Decision.DENY:
+            return False, "fresh check denies: execution refused"
+        if fresh.decision is Decision.ALLOW:
+            if any(r.rule == "human_approval" for r in fresh.reasons):
                 return True, "human approval matches exact arguments (single use)"
+            return True, "fresh check allows"
         return False, "no matching human approval for these exact arguments"
 
     def _consume(self, approval: dict) -> None:

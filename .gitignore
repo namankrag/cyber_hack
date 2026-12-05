@@ -10,3 +10,7 @@ audit.redteam.jsonl
 agentshield/gateway/build_info.json
 # Console policy publishes: previous versions + change log (local state)
 policies/.history/
+audit.log.approvals.jsonl
+*.approvals.jsonl
+*.enforce.json
+audit.log.jsonl.*

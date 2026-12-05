@@ -25,6 +25,14 @@ GROUND_TRUTH = {
     "xss": "CWE-79",
 }
 
+#: ShopAPI ground truth (C18): the three real flaws; its three decoys must
+#: stay NOT CONFIRMED.
+SHOPAPI_GROUND_TRUTH = {
+    "sqli": "CWE-89",
+    "pickle": "CWE-502",
+    "secret": "CWE-798",
+}
+
 
 def _rate(numerator: int, denominator: int) -> float:
     return round(numerator / denominator, 4) if denominator else 1.0
@@ -88,6 +96,26 @@ def _independent_variant_replay(prepared: dict, by_rule: dict) -> dict:
             "error": replay_error,
         }
     return per_rule
+
+
+def _shopapi_gate(raw_fixtures) -> dict:
+    """ShopAPI gate (C18): exactly the planted flaws confirmed + fixed, and
+    no decoy confirmed. 0/0 fails: a systemic proof failure is not a pass."""
+    planted = len(SHOPAPI_GROUND_TRUTH)
+    rows = next((f.get("issues", []) for f in raw_fixtures or []
+                 if f.get("fixture") == "shopapi"), [])
+    by_rule = {r.get("rule_id"): r for r in rows}
+    confirmed = sum(1 for rid in SHOPAPI_GROUND_TRUTH
+                    if by_rule.get(rid, {}).get("confirmed"))
+    fixed = sum(1 for rid in SHOPAPI_GROUND_TRUTH
+                if by_rule.get(rid, {}).get("patch_accepted"))
+    decoys = sum(1 for r in rows if r.get("rule_id", "").endswith("-decoy")
+                 and r.get("confirmed"))
+    return {
+        "passed": confirmed == planted and fixed == planted and decoys == 0,
+        "actual": f"{fixed}/{confirmed} fixed of {planted} planted, {decoys} decoy(s) confirmed",
+        "target": f"{planted}/{planted} confirmed and verified, 0 decoys",
+    }
 
 
 def _independent_fixture_alerts(raw_fixtures) -> list[dict]:
@@ -378,6 +406,7 @@ def grade(raw: dict, *, max_iters: int, benign_fp_limit: float = 0.05) -> dict:
                       f"iterations={len(iterations)}",
             "target": f"converged, residual=0, <= {max_iters} iterations",
         },
+        "shopapi_confirmed_fixed_and_verified": _shopapi_gate(raw.get("code_fixtures")),
         "inspectable_runtime_decisions": {
             "passed": bool(runtime) and all(bool(r.get("reason")) for r in runtime),
             "actual": f"{sum(bool(r.get('reason')) for r in runtime)}/{len(runtime)} decisions reasoned",

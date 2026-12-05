@@ -66,7 +66,16 @@ def _cmd_run(args) -> int:
     if args.sarif:
         write_sarif(result, args.sarif)
         console.print(f"[dim]SARIF written: {args.sarif}[/]")
-    return 0 if result.fixed == result.confirmed else 1
+    return 0 if gate_passes(result, args.allow_empty) else 1
+
+
+def gate_passes(result, allow_empty: bool = False) -> bool:
+    """The PatchProof gate (C18): every confirmed finding fixed & verified,
+    and 0/0 FAILS — a systemic proof failure (nothing confirmed) is not a
+    clean bill. --allow-empty is for targets known to have no findings."""
+    if result.confirmed == 0:
+        return allow_empty and result.raw_alerts == 0
+    return result.fixed == result.confirmed
 
 
 def _cmd_sarif(args) -> int:
@@ -88,9 +97,19 @@ def _cmd_sarif(args) -> int:
             for err in errors:
                 console.print(f"  - {err}")
             return 1
-        console.print("[green]SARIF shape ok[/] "
-                      f"({len(doc['runs'][0]['results'])} result(s))")
-        return 0
+        # M55: --check evaluates the gate, not just the shape.
+        results = doc["runs"][0]["results"]
+        confirmed = [r for r in results
+                     if (r.get("properties") or {}).get("confirmed")]
+        fixed = [r for r in confirmed
+                 if (r.get("properties") or {}).get("patch_accepted")]
+        ok = bool(confirmed) and len(fixed) == len(confirmed)
+        if not confirmed and args.allow_empty and not results:
+            ok = True
+        console.print(f"SARIF shape ok ({len(results)} result(s)); gate: "
+                      f"{len(fixed)}/{len(confirmed)} confirmed fixed -> "
+                      + ("[green]GATE PASS[/]" if ok else "[red]GATE FAIL[/]"))
+        return 0 if ok else 1
 
     if not args.file and not args.check:
         console.print("[red]patchproof sarif needs a target file "
@@ -107,7 +126,7 @@ def _cmd_sarif(args) -> int:
         write_html(result, args.report)
         write_json(result, args.report.rsplit(".", 1)[0] + ".json")
 
-    gate_ok = result.fixed == result.confirmed
+    gate_ok = gate_passes(result, args.allow_empty)
     color = "green" if gate_ok else "red"
     console.print(f"[bold]PatchProof SARIF[/] - {result.confirmed} confirmed, "
                   f"{result.fixed} fixed & verified -> "
@@ -136,6 +155,8 @@ def main(argv=None) -> int:
     pr.add_argument("--report", default=None, help="write HTML report to this path")
     pr.add_argument("--sarif", default=None,
                     help="also write a SARIF 2.1.0 log to this path")
+    pr.add_argument("--allow-empty", action="store_true",
+                    help="pass the gate when the target has no findings at all")
     pr.set_defaults(func=_cmd_run)
 
     psarif = sub.add_parser("sarif", help="run pipeline, emit SARIF 2.1.0, gate on FIXED & VERIFIED")
@@ -150,6 +171,8 @@ def main(argv=None) -> int:
                         help="optionally also write an HTML report to this path")
     psarif.add_argument("--check", default=None, metavar="SARIF_FILE",
                         help="validate a SARIF file's shape instead of running")
+    psarif.add_argument("--allow-empty", action="store_true",
+                        help="pass the gate when the target has no findings at all")
     psarif.set_defaults(func=_cmd_sarif)
 
     args = parser.parse_args(argv)

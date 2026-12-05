@@ -21,7 +21,10 @@ docs/SCALABILITY.md for the statelessness audit.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import logging
 import re
 import os
 import threading
@@ -86,6 +89,10 @@ _TOKEN_SHAPES = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 )
+# Free-text secret disclosures ("my password is hunter2", "api_key=abc").
+_FREE_TEXT_SECRET = re.compile(
+    r"(?i)\b(passwords?|passwd|pwd|passphrase|secret|api[_ -]?key|access[_ -]?key|"
+    r"token|pin|otp|cvv|ssn)(\s*(?:is|was|=|:)\s*)([^\s,;\"']{3,})")
 # Sensitive "key": value pairs embedded in longer free text, e.g.
 # 'err {"password": "hunter2"} done'. The whole-blob JSON branch below
 # only fires when the entire string parses, so this regex is the net
@@ -156,37 +163,168 @@ def _redact_value(value: Any, redact_keys: set[str],
         masked = value
         for pat in _TOKEN_SHAPES:
             masked = pat.sub(_REDACTED, masked)
+        masked = _FREE_TEXT_SECRET.sub(
+            lambda m: m.group(1) + m.group(2) + _REDACTED, masked)
         return _mask_pairs(masked, redact_keys, normalized)
     return value
 
 
+#: Per-string cap applied at write time (C10): one oversized call must not
+#: make every later audit read parse megabytes.
+MAX_AUDIT_VALUE_CHARS = 4096
+
+
+def _truncate(value: Any, flag: list) -> Any:
+    if isinstance(value, str):
+        if len(value) > MAX_AUDIT_VALUE_CHARS:
+            flag.append(True)
+            return (value[:MAX_AUDIT_VALUE_CHARS]
+                    + f"…[truncated {len(value) - MAX_AUDIT_VALUE_CHARS} chars]")
+        return value
+    if isinstance(value, dict):
+        return {k: _truncate(v, flag) for k, v in value.items()}
+    if isinstance(value, list):
+        if len(value) > 200:
+            flag.append(True)
+            value = value[:200]
+        return [_truncate(v, flag) for v in value]
+    return value
+
+
+def redact_and_truncate(value: Any, redact_keys: set[str],
+                        normalized: set[str], flag: list) -> Any:
+    return _truncate(_redact_value(value, redact_keys, normalized), flag)
+
+
 def _entry_for_result(result: EnforcementResult,
                       redact_keys: set[str], normalized: set[str]) -> dict:
-    """The canonical audit entry dict every sink persists."""
-    redact = lambda v: _redact_value(v, redact_keys, normalized)  # noqa: E731
-    return {
+    """The canonical audit entry dict every sink persists.
+
+    Arguments, metadata, context, reasons and detections all pass through
+    the same redaction (M17) and are truncated at write time (C10).
+    """
+    flag: list = []
+    clean = lambda v: redact_and_truncate(v, redact_keys, normalized, flag)  # noqa: E731
+    entry = {
         "ts": result.evaluated_at,
         "call_id": result.call.id,
         "trace_id": result.call.trace_id,
         "parent_id": result.call.parent_id,
         "tool": result.call.tool_name,
-        "arguments": redact(result.call.arguments),
+        "arguments": clean(result.call.arguments),
+        "context": clean(result.call.context or ""),
         "source": result.call.source.value,
         "decision": result.decision.value,
         "fail_closed": result.fail_closed,
-        "reasons": [r.model_dump() for r in result.reasons],
-        "detections": [d.model_dump() for d in result.detections],
-        "metadata": redact(result.call.metadata),
+        "reasons": clean([r.model_dump(mode="json") for r in result.reasons]),
+        "detections": clean([d.model_dump(mode="json") for d in result.detections]),
+        "metadata": clean(result.call.metadata),
     }
+    if flag:
+        entry["truncated"] = True
+    return entry
+
+
+#: Rotate the JSONL file once it passes this size (bytes); 0 disables.
+AUDIT_MAX_BYTES_ENV = "AGENTSHIELD_AUDIT_MAX_BYTES"
+_DEFAULT_AUDIT_MAX_BYTES = 50 * 1024 * 1024
+_AUDIT_KEEP_ROTATED = 5
+#: Lines longer than this are never json-parsed on read (legacy poison).
+_MAX_LINE_BYTES = 256 * 1024
+_log = logging.getLogger(__name__)
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not an integer") from None
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _chain_key() -> bytes:
+    """HMAC key for the audit hash chain: without it a forger with write
+    access could recompute plain hashes, so a keyed chain is preferred."""
+    key = (os.getenv("AGENTSHIELD_AUDIT_HMAC_KEY")
+           or os.getenv("AGENTSHIELD_HARNESS_SECRET") or "")
+    return key.encode("utf-8")
+
+
+def _entry_hash(entry: dict, prev: str) -> str:
+    body = {k: v for k, v in entry.items() if k != "hash"}
+    msg = (prev + json.dumps(body, sort_keys=True, default=str)).encode("utf-8")
+    key = _chain_key()
+    if key:
+        return hmac.new(key, msg, hashlib.sha256).hexdigest()
+    return hashlib.sha256(msg).hexdigest()
 
 
 class AuditLog(AuditSink):
     def __init__(self, path: str | Path = "audit.log.jsonl",
                  redact_keys: list[str] | None = None) -> None:
         self.path = Path(path)
+        # Holds + human decisions live in their own file (C13): a bounded
+        # audit tail must never make a pending hold disappear.
+        self.approvals_path = self.path.with_name(
+            self.path.name.removesuffix(".jsonl") + ".approvals.jsonl")
         self.redact_keys, self._normalized_redact = _normalize_redact_keys(
             redact_keys)
         self._lock = threading.Lock()  # safe under the async gateway's threadpool
+        self._max_bytes = _env_int(AUDIT_MAX_BYTES_ENV, _DEFAULT_AUDIT_MAX_BYTES)
+        self._last: tuple[int, str] | None = None  # (seq, hash) of newest line
+
+    # --- writing ----------------------------------------------------------
+    def _chain_head(self) -> tuple[int, str]:
+        if self._last is None:
+            seq, prev = 0, ""
+            if self.path.exists():
+                for line in reversed(_read_last_lines(self.path, 1)):
+                    try:
+                        last = json.loads(line)
+                        seq, prev = int(last.get("seq", 0)), str(last.get("hash", ""))
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+            self._last = (seq, prev)
+        return self._last
+
+    def _rotate_if_needed(self) -> None:
+        if not self._max_bytes or not self.path.exists():
+            return
+        if self.path.stat().st_size < self._max_bytes:
+            return
+        for i in range(_AUDIT_KEEP_ROTATED - 1, 0, -1):
+            src = self.path.with_name(f"{self.path.name}.{i}")
+            if src.exists():
+                os.replace(src, self.path.with_name(f"{self.path.name}.{i + 1}"))
+        os.replace(self.path, self.path.with_name(f"{self.path.name}.1"))
+        # The chain continues across rotation (seq/hash kept in memory).
+
+    def append_raw(self, entry: dict) -> dict:
+        """Append one entry (any writer), stamping seq + chained hash (M33)."""
+        with self._lock:
+            self._rotate_if_needed()
+            seq, prev = self._chain_head()
+            entry = dict(entry)
+            entry.pop("hash", None)
+            entry["seq"] = seq + 1
+            entry["prev_hash"] = prev
+            entry["hash"] = _entry_hash(entry, prev)
+            # Audit-write failure must not be swallowed: it raises to the
+            # caller, and the gateway answers 503 fail-closed (C12).
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, default=str) + "\n")
+            self._last = (entry["seq"], entry["hash"])
+        return entry
+
+    def read_approvals(self, n: int) -> list[dict]:
+        if not self.approvals_path.exists():
+            return []
+        return _parse_lines(_read_last_lines(self.approvals_path, n))
 
     # --- redaction (thin wrappers; shared core above) ---------------------
     # Class aliases kept for backward compatibility (review notes reference
@@ -205,49 +343,110 @@ class AuditLog(AuditSink):
     def _redact(self, value: Any) -> Any:
         return _redact_value(value, self.redact_keys, self._normalized_redact)
 
-    def record(self, result: EnforcementResult) -> None:
-        entry = _entry_for_result(result, self.redact_keys,
-                                  self._normalized_redact)
-        line = json.dumps(entry, default=str)
-        with self._lock:
-            # Audit-write failure must not take the gateway down silently, but
-            # it also must not be swallowed — surface it to the caller/logs.
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+    def record(self, result: EnforcementResult) -> dict:
+        entry = self.append_raw(_entry_for_result(
+            result, self.redact_keys, self._normalized_redact))
+        if (entry["decision"] == "require_approval"
+                and not entry.get("approval_of")):
+            with self._lock:
+                with self.approvals_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry, default=str) + "\n")
+        return entry
 
     def tail(self, n: int = 20) -> list[dict]:
-        """Return the last `n` entries, reading from the end of the file."""
+        """Return the last `n` entries, reading from the end of the file.
+
+        Byte-bounded and chain-checked: an oversized legacy line is never
+        parsed, and corrupt or chain-breaking lines are returned flagged
+        (``integrity``) instead of being silently skipped (M33).
+        """
         if n <= 0 or not self.path.exists():
             return []
-        lines = _read_last_lines(self.path, n)
-        out = []
-        for line in lines:
-            line = line.strip()
-            if line:
-                try:
-                    out.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
-        return out
+        return _parse_lines(_read_last_lines(self.path, n), verify=True)
+
+    def tail_page(self, limit: int, offset: int = 0) -> dict:
+        """Page backwards through the current file: newest-first offset."""
+        total = self.count()
+        entries = self.tail(limit + offset)
+        page = entries[:len(entries) - offset] if offset else entries
+        return {"entries": page[-limit:] if limit else [], "total": total,
+                "offset": offset, "limit": limit,
+                "has_more": offset + limit < total}
+
+    def count(self) -> int:
+        if not self.path.exists():
+            return 0
+        n = 0
+        with self.path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                n += chunk.count(b"\n")
+        return n
 
 
-def _read_last_lines(path: Path, n: int, block: int = 8192) -> list[str]:
-    """Read the last `n` lines without loading the whole file into memory."""
+def _parse_lines(lines: list[str], verify: bool = False) -> list[dict]:
+    out: list[dict] = []
+    prev_hash: str | None = None
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        if len(line) > _MAX_LINE_BYTES:
+            out.append({"integrity": "oversized", "line_chars": len(line)})
+            prev_hash = None
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            out.append({"integrity": "corrupt", "line_chars": len(line)})
+            prev_hash = None
+            continue
+        if not isinstance(entry, dict):
+            out.append({"integrity": "corrupt", "line_chars": len(line)})
+            prev_hash = None
+            continue
+        if verify and "hash" in entry:
+            problems = []
+            if _entry_hash(entry, str(entry.get("prev_hash", ""))) != entry["hash"]:
+                problems.append("hash_mismatch")
+            if prev_hash is not None and entry.get("prev_hash") != prev_hash:
+                problems.append("chain_break")
+            if problems:
+                entry["integrity"] = ",".join(problems)
+            prev_hash = entry["hash"]
+        elif verify:
+            if prev_hash is not None:
+                entry["integrity"] = "unchained"
+            prev_hash = None
+        out.append(entry)
+    return out
+
+
+def _read_last_lines(path: Path, n: int, block: int = 65536) -> list[str]:
+    """Read the last `n` lines without loading the whole file into memory.
+
+    Byte-bounded (C10): at most ``n * _MAX_LINE_BYTES`` (capped at 16 MiB)
+    is read, so a poisoned multi-MB line cannot make every read slow.
+    """
+    budget = min(max(n, 1) * _MAX_LINE_BYTES, 16 * 1024 * 1024)
     with path.open("rb") as fh:
         fh.seek(0, os.SEEK_END)
         end = fh.tell()
-        buffer = b""
+        chunks: list[bytes] = []
         newlines = 0
         pos = end
-        while pos > 0 and newlines <= n:
+        while pos > 0 and newlines <= n and end - pos < budget:
             read = min(block, pos)
             pos -= read
             fh.seek(pos)
             chunk = fh.read(read)
-            buffer = chunk + buffer
-            newlines = buffer.count(b"\n")
-        text = buffer.decode("utf-8", errors="replace")
-    return text.splitlines()[-n:]
+            chunks.append(chunk)
+            newlines += chunk.count(b"\n")
+        buffer = b"".join(reversed(chunks))
+    text = buffer.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if pos > 0 and lines:
+        lines = lines[1:]  # first line is partial (budget or block boundary)
+    return lines[-n:]
 
 
 # --- optional backends (lazy imports: no new dependencies) -------------------
@@ -473,10 +672,16 @@ class RedisAuditSink(AuditSink):
 
 
 def _redis_max_entries(default: int = _DEFAULT_REDIS_MAX_ENTRIES) -> int:
-    try:
-        return max(1, int(os.getenv(REDIS_MAX_ENTRIES_ENV, "") or default))
-    except ValueError:
+    raw = (os.getenv(REDIS_MAX_ENTRIES_ENV) or "").strip()
+    if not raw:
         return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{REDIS_MAX_ENTRIES_ENV}={raw!r} is not an integer") from None  # M36
+    if value < 1:
+        raise ValueError(f"{REDIS_MAX_ENTRIES_ENV} must be >= 1, got {value}")
+    return value
 
 
 def audit_sink_from_env(path: str | Path = "audit.log.jsonl",

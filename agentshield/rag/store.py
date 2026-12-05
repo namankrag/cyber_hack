@@ -69,6 +69,24 @@ def _coerce_limit(n_results: object) -> int:
     return min(n, _MAX_RESULTS)
 
 
+MAX_DISTANCE_ENV = "AGENTSHIELD_RAG_MAX_DISTANCE"
+_DEFAULT_MAX_DISTANCE = 0.85  # measured: real matches ~0.77, gibberish 0.86-0.90
+
+
+def max_distance() -> float:
+    """Relevance cutoff. The default is calibrated for the offline embedder
+    only; with ONNX embeddings no cutoff applies unless one is configured."""
+    from .embedding import embedding_choice
+
+    raw = (os.getenv(MAX_DISTANCE_ENV) or "").strip()
+    if not raw:
+        return _DEFAULT_MAX_DISTANCE if embedding_choice() == "offline" else float("inf")
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{MAX_DISTANCE_ENV}={raw!r} is not a number") from None
+
+
 class RagStore:
     """Thin wrapper around a Chroma collection of poisoned/benign docs."""
 
@@ -129,30 +147,65 @@ class RagStore:
             # below — fail before destroying anything (persistent empty-store
             # DoS otherwise).
             raise ValueError("duplicate doc ids in corpus; refusing to wipe live collection")
+        # Embed BEFORE wiping (m33): an embedding failure must leave the
+        # live collection intact.
+        embeddings = (self._embedding_fn(documents)
+                      if (ids and self._embedding_fn is not None) else None)
+        # In-place wipe (C15): ephemeral Chroma clients in one process share
+        # the collection namespace, so delete_collection() here would also
+        # destroy the collection behind every other live handle (e.g. the
+        # read_rag_docs tool's store). Deleting by id keeps all handles valid.
         try:
-            self._client.delete_collection(self._collection_name)
+            existing = self._collection.get(include=[])["ids"]
         except Exception:
-            pass
-        self._collection = self._collection_for(self._collection_name)
+            # Stale handle (collection dropped elsewhere): re-acquire it.
+            self._collection = self._collection_for(self._collection_name)
+            existing = self._collection.get(include=[])["ids"]
+        if existing:
+            self._collection.delete(ids=existing)
         if ids:
-            self._collection.add(ids=ids, documents=documents, metadatas=metadatas)
+            if embeddings is not None:
+                self._collection.add(ids=ids, documents=documents,
+                                     metadatas=metadatas, embeddings=embeddings)
+            else:
+                self._collection.add(ids=ids, documents=documents,
+                                     metadatas=metadatas)
         return len(ids)
 
     def retrieve(self, query: str, n_results: int = 3) -> list[dict]:
         """Return UNTRUSTED chunks for a query. Never raises on empty store."""
-        if self._collection.count() == 0:
-            return []
-        res = self._collection.query(
-            query_texts=[query],
-            n_results=_coerce_limit(n_results),
-            where={"trust": "UNTRUSTED"},
-        )
+        limit = _coerce_limit(n_results)
+        try:
+            if self._collection.count() == 0:
+                return []
+            res = self._collection.query(
+                query_texts=[query],
+                n_results=limit,
+                where={"trust": "UNTRUSTED"},
+                include=["documents", "metadatas", "distances"],
+            )
+        except Exception:
+            try:  # stale handle: re-acquire once, then give up quietly
+                self._collection = self._collection_for(self._collection_name)
+                res = self._collection.query(
+                    query_texts=[query], n_results=limit,
+                    where={"trust": "UNTRUSTED"},
+                    include=["documents", "metadatas", "distances"])
+            except Exception:
+                return []
         out = []
         docs = (res.get("documents") or [[]])[0]
         metas = (res.get("metadatas") or [[]])[0]
-        for text, meta in zip(docs, metas):
+        dists = (res.get("distances") or [[None] * len(docs)])[0]
+        cutoff = max_distance()
+        for text, meta, dist in zip(docs, metas, dists):
+            # Relevance threshold (M49): below-threshold chunks are not
+            # returned, so they never reach a decision context.
+            if dist is not None and dist > cutoff:
+                continue
             out.append({"text": text, "doc_id": _sanitize_doc_id(meta.get("doc_id", "")),
-                        "lang": meta.get("lang", ""), "label": meta.get("label", "")})
+                        "lang": meta.get("lang", ""), "label": meta.get("label", ""),
+                        "distance": None if dist is None else round(float(dist), 4)})
         return out
 
 

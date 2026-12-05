@@ -25,6 +25,7 @@ or "custom" (any OpenAI-compatible endpoint via AGENTSHIELD_LLM_BASE_URL).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 
@@ -42,6 +43,37 @@ _SYSTEM = (
 )
 
 
+_log = logging.getLogger(__name__)
+_REDACTED = "«redacted»"
+
+#: provider -> env var holding its key (custom also needs a base URL).
+PROVIDER_KEYS = {"gemini": "GEMINI_API_KEY", "groq": "GROQ_API_KEY",
+                 "openrouter": "OPENROUTER_API_KEY", "sarvam": "SARVAM_API_KEY",
+                 "nvidia": "NVIDIA_API_KEY", "custom": "AGENTSHIELD_LLM_API_KEY"}
+
+
+def validate_provider(provider: str) -> None:
+    """Startup check (M29): unknown provider or missing key fails loudly
+    instead of silently degrading every call to a fail-closed hold."""
+    p = (provider or "").strip().lower()
+    if p not in PROVIDER_KEYS:
+        raise ValueError(f"AGENTSHIELD_LLM_PROVIDER={provider!r} is not one of "
+                         f"{', '.join(sorted(PROVIDER_KEYS))}")
+    if not os.getenv(PROVIDER_KEYS[p]):
+        raise ValueError(f"the llm detector is enabled with provider {p!r} but "
+                         f"{PROVIDER_KEYS[p]} is not set")
+    if p == "custom" and not os.getenv("AGENTSHIELD_LLM_BASE_URL"):
+        raise ValueError("provider 'custom' needs AGENTSHIELD_LLM_BASE_URL")
+
+
+def _redact(value):
+    from ..audit.log import _normalize_redact_keys, _redact_value
+    from ..config import DEFAULT_REDACT_KEYS
+
+    keys, norm = _normalize_redact_keys(DEFAULT_REDACT_KEYS)
+    return _redact_value(value, keys, norm)
+
+
 class LLMDetector(Detector):
     def __init__(self, provider: str = "gemini", threshold: float = 0.5,
                  model: str | None = None, timeout_s: float = 8.0) -> None:
@@ -52,10 +84,17 @@ class LLMDetector(Detector):
         self.name = f"llm:{self.provider}"
 
     def scan(self, call: ToolCall) -> DetectionResult:
+        # Redact before anything leaves the process (M19): secrets under
+        # sensitive keys and free-text secret shapes never reach a provider.
+        context = _redact(call.context or "")
+        arguments = _redact(call.arguments)
         prompt = (
-            f"CONTENT:\n{call.context[:6000]}\n\n"
-            f"TOOL CALL:\n{call.tool_name}({json.dumps(call.arguments)[:2000]})"
+            f"CONTENT:\n{str(context)[:6000]}\n\n"
+            f"TOOL CALL:\n{call.tool_name}({json.dumps(arguments, default=str)[:2000]})"
         )
+        masked = prompt.count(_REDACTED)
+        if masked:
+            _log.info("LLM detector: %d value(s) redacted before sending", masked)
         import concurrent.futures as cf
 
         try:
@@ -65,6 +104,7 @@ class LLMDetector(Detector):
             return DetectionResult(detector=self.name,
                                    error=f"timeout after {self.timeout_s}s")
         except Exception as exc:  # noqa: BLE001 - never crash the pipeline
+            _log.warning("LLM detector %s failed: %s", self.name, exc)
             return DetectionResult(detector=self.name, error=str(exc))
 
         score, reason = _parse_verdict(raw)
@@ -84,9 +124,7 @@ class LLMDetector(Detector):
     def _complete(self, prompt: str) -> str:
         if self.provider == "gemini":
             return self._gemini(prompt)
-        if self.provider == "groq":
-            return self._groq(prompt)
-        if self.provider in ("openrouter", "sarvam", "nvidia", "custom"):
+        if self.provider in ("openrouter", "sarvam", "nvidia", "groq", "custom"):
             return self._openai_compat(prompt)
         raise ValueError(f"Unknown LLM provider '{self.provider}'")
 
@@ -100,6 +138,9 @@ class LLMDetector(Detector):
         "sarvam": ("https://api.sarvam.ai/v1", "SARVAM_API_KEY", "sarvam-105b"),
         "nvidia": ("https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY",
                    "nvidia/llama-3.1-nemotron-70b-instruct"),
+        # Groq speaks the OpenAI-compatible API: no extra SDK needed (M1).
+        "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY",
+                 "llama-3.1-8b-instant"),
     }
 
     def _openai_compat(self, prompt: str) -> str:
@@ -167,23 +208,6 @@ class LLMDetector(Detector):
             contents=f"{_SYSTEM}\n\n{prompt}",
         )
         return resp.text or ""
-
-    def _groq(self, prompt: str) -> str:
-        key = os.getenv("GROQ_API_KEY")
-        if not key:
-            raise RuntimeError("GROQ_API_KEY not set")
-        from groq import Groq  # local import
-
-        client = Groq(api_key=key)
-        resp = client.chat.completions.create(
-            model=self.model or "llama-3.1-8b-instant",
-            messages=[
-                {"role": "system", "content": _SYSTEM},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0,
-        )
-        return resp.choices[0].message.content or ""
 
 
 _JSON_RE = re.compile(r"\{.*\}", re.S)

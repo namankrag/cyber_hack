@@ -13,13 +13,15 @@ from __future__ import annotations
 import os
 import sys
 
-from .queue import ApprovalQueue
+import getpass
+
+from .queue import ApprovalQueue, approval_store_from_env
 from ..audit.log import AuditLog
 
 
 def _queue() -> ApprovalQueue:
-    return ApprovalQueue(AuditLog(os.getenv("AGENTSHIELD_AUDIT_PATH",
-                                           "audit.log.jsonl")))
+    audit = AuditLog(os.getenv("AGENTSHIELD_AUDIT_PATH", "audit.log.jsonl"))
+    return ApprovalQueue(audit, store=approval_store_from_env(audit))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,7 +42,7 @@ def main(argv: list[str] | None = None) -> int:
         print("need CALL_ID")
         return 2
     try:
-        entry = q.decide(args[1], args[0], approver="cli-human")
+        entry = q.decide(args[1], args[0], approver=f"cli:{getpass.getuser()}")
     except ValueError as ex:
         print(f"refused: {ex}")
         return 1

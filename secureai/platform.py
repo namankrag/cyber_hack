@@ -55,7 +55,18 @@ def _runtime_scenarios():
     ]
 
 
-def run(engine: str = "auto", use_ai: bool = False) -> PlatformResult:
+def run_runtime_only() -> PlatformResult:
+    """The runtime layer alone (M51): AgentShield decisions, no code scan."""
+    from agentshield.engine_factory import AgentShield
+
+    result = PlatformResult()
+    shield = AgentShield()
+    for call in _runtime_scenarios():
+        result.store.add(from_enforcement(shield.check(call)))
+    return result
+
+
+def run(engine: str = "auto", use_ai: bool = False, progress=None) -> PlatformResult:
     from agentshield.engine_factory import AgentShield
     from agentshield.models import Decision
 
@@ -71,8 +82,12 @@ def run(engine: str = "auto", use_ai: bool = False) -> PlatformResult:
                 and call.tool_name in bridge.TOOL_SOURCES
                 and call.tool_name not in result.triggered_scans):
             result.triggered_scans.append(call.tool_name)
+            if progress:
+                progress(f"bridge: runtime block on {call.tool_name} -> "
+                         "PatchProof scan/prove/patch (slow step)")
             for ev in bridge.on_runtime_block(call.tool_name,
-                                              engine="ast" if engine == "auto" else engine):
+                                              engine="ast" if engine == "auto" else engine,
+                                              use_ai=use_ai):
                 result.store.add(ev)
 
     return result

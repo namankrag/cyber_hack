@@ -129,7 +129,7 @@ class PolicyEngine:
                 rule="detector_error_fail_closed",
                 decision=d,
                 detail=(f"Detector(s) [{names}] could not run "
-                        f"({errored[0].error}). Escalating under fail-closed."),
+                        "(detail in the gateway log). Escalating under fail-closed."),
             ))
             fail_closed = True
             decision = most_restrictive(decision, d)

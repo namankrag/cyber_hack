@@ -3,7 +3,7 @@
     secureai platform [--report dash.html] [--engine ...] [--ai]
         Run both layers + the bridge, render the unified dashboard.
     secureai runtime
-        Run the AgentShield runtime scenarios only.
+        Run the AgentShield runtime scenarios only (no PatchProof, seconds).
     secureai harden [tools...] [--engine ...] [--ai]
         Harden the implementations of governed tools (PatchProof).
     secureai loop [--max-iters N] [--report PATH]
@@ -24,6 +24,24 @@ from rich.console import Console
 from rich.table import Table
 
 console = Console()
+_T0 = time.perf_counter()
+
+
+def _progress(message: str) -> None:
+    """Heartbeat with elapsed time (M54): long steps never run silently."""
+    console.print(f"[dim][{time.perf_counter() - _T0:6.1f}s][/] {message}")
+
+
+def _warn_ai(requested: bool) -> None:
+    """M52: say loudly when --ai cannot do anything."""
+    if not requested:
+        return
+    from patchproof.ai_patch import AIPatcher
+
+    if not AIPatcher().available():
+        console.print("[bold yellow]WARNING: --ai requested but no AI provider key "
+                      "is configured (GEMINI_API_KEY / GROQ_API_KEY); running "
+                      "with curated patches only.[/]")
 
 _SEV_STYLE = {"critical": "bold red", "high": "red", "medium": "yellow",
               "low": "blue", "info": "dim"}
@@ -47,7 +65,10 @@ def _cmd_platform(args) -> int:
     from .platform import run
     from .dashboard import write_html
     console.rule("[bold]SecureAI - guard the agent + harden its tools[/]")
-    result = run(engine=args.engine, use_ai=args.ai)
+    _warn_ai(args.ai)
+    _progress("runtime: checking agent tool calls through AgentShield")
+    result = run(engine=args.engine, use_ai=args.ai, progress=_progress)
+    _progress("done")
     _print_events(result.runtime, "Runtime | AgentShield")
     _print_events(result.code, "Code | PatchProof (root-cause remediation)")
     c = result.store.counts()
@@ -64,17 +85,26 @@ def _cmd_platform(args) -> int:
 
 
 def _cmd_runtime(args) -> int:
-    from .platform import run
-    result = run()
+    """Runtime layer ONLY (M51): no PatchProof, no bridge scan."""
+    from .platform import run_runtime_only
+    result = run_runtime_only()
     _print_events(result.runtime, "Runtime | AgentShield")
     return 0
 
 
 def _cmd_harden(args) -> int:
-    from .bridge import harden_tools, TOOL_SOURCES
-    from .core import from_issue  # noqa: F401
+    from .bridge import TOOL_SOURCES, harden_tools, unknown_tools
+    unknown = unknown_tools(args.tools or [])
+    if unknown:
+        # M53: a typo must not look like a clean bill of health.
+        console.print(f"[red]unknown tool(s): {', '.join(unknown)}[/]. Known tools: "
+                      f"{', '.join(sorted(TOOL_SOURCES))}")
+        return 2
     tools = args.tools or sorted(set(TOOL_SOURCES))
+    _warn_ai(args.ai)
+    _progress(f"hardening {', '.join(tools)} (scan -> prove -> patch -> verify)")
     events, results = harden_tools(tools, engine=args.engine, use_ai=args.ai)
+    _progress("done")
     _print_events(events, f"Code | hardening tools: {', '.join(tools)}")
     fixed = sum(r.fixed for r in results.values())
     confirmed = sum(r.confirmed for r in results.values())
@@ -86,7 +116,9 @@ def _cmd_harden(args) -> int:
 def _cmd_loop(args) -> int:
     from .loop import run_remediation_loop, write_loop_json
 
+    _progress(f"closed loop: attack -> patch -> re-attack, up to {args.max_iters} iterations")
     result = run_remediation_loop(max_iters=args.max_iters)
+    _progress("loop finished")
     if args.report:
         write_loop_json(result, args.report)
     for iteration in result.iterations:
@@ -110,8 +142,11 @@ def _cmd_loop(args) -> int:
 def _run_eval(args, tuned: bool = False) -> int:
     from .evaluation import evaluate_once, evaluate_tuned, write_scorecard
 
-    report = (evaluate_tuned(max_iters=args.max_iters) if tuned else
-              evaluate_once(threshold=args.threshold, max_iters=args.max_iters))
+    _progress("eval: runtime dataset, PatchProof on both fixtures, remediation "
+              "loop, independent grader (several minutes; heartbeat below)")
+    report = (evaluate_tuned(max_iters=args.max_iters, progress=_progress) if tuned else
+              evaluate_once(threshold=args.threshold, max_iters=args.max_iters,
+                            progress=_progress))
     json_path, html_path = write_scorecard(report, args.out_dir)
     gates = report["grading"]["gates"]
     passed = sum(1 for gate in gates.values() if gate["passed"])
@@ -161,7 +196,7 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pp = sub.add_parser("platform", help="run both layers + the bridge")
-    pp.add_argument("--engine", default="auto")
+    pp.add_argument("--engine", default="auto", choices=["ast", "semgrep", "both", "auto"])
     pp.add_argument("--ai", action="store_true")
     pp.add_argument("--report", default=None)
     pp.set_defaults(func=_cmd_platform)
@@ -171,7 +206,7 @@ def main(argv=None) -> int:
 
     ph = sub.add_parser("harden", help="harden governed tools' implementations")
     ph.add_argument("tools", nargs="*", help="tool names (default: all mapped)")
-    ph.add_argument("--engine", default="auto")
+    ph.add_argument("--engine", default="auto", choices=["ast", "semgrep", "both", "auto"])
     ph.add_argument("--ai", action="store_true")
     ph.set_defaults(func=_cmd_harden)
 
@@ -186,13 +221,13 @@ def main(argv=None) -> int:
     pe.set_defaults(func=_cmd_eval, mode="once")
     pe.add_argument("--max-iters", type=int, default=8)
     pe.add_argument("--threshold", type=float, default=0.5)
-    pe.add_argument("--out-dir", default=".")
+    pe.add_argument("--out-dir", default="reports")
 
     pw = sub.add_parser("watch", help="re-evaluate when tool code changes")
     pw.add_argument("--interval", type=float, default=1.0)
     pw.add_argument("--max-iters", type=int, default=8)
     pw.add_argument("--threshold", type=float, default=0.5)
-    pw.add_argument("--out-dir", default=".")
+    pw.add_argument("--out-dir", default="reports")
     pw.set_defaults(func=_cmd_watch)
 
     args = p.parse_args(argv)

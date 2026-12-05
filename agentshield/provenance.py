@@ -261,6 +261,11 @@ def resolve_detail(
     def _dev(reason: str) -> tuple[TrustLevel, str]:
         return asserted, f"insecure dev mode ({reason}): honored, flagged in /health"
 
+    if _secret() is None and not insecure_dev_mode():
+        return TrustLevel.UNTRUSTED, ("no harness secret configured: claims cannot "
+                                      "be verified (set AGENTSHIELD_HARNESS_SECRET, "
+                                      "or AGENTSHIELD_INSECURE_DEV=1 for local dev)")
+
     if not isinstance(token, str) or not token:
         # A non-string token (list/dict/int smuggled in via JSON args)
         # previously crashed hmac.compare_digest with TypeError inside the
@@ -283,7 +288,10 @@ def resolve_detail(
 
     key = _secret()
     if key is None:
-        return _dev("no harness secret configured")
+        if insecure_dev_mode():
+            return _dev("no harness secret configured")
+        return TrustLevel.UNTRUSTED, ("no harness secret configured: claims cannot "
+                                      "be verified (set AGENTSHIELD_HARNESS_SECRET)")
     body = ".".join([_TOKEN_VERSION, tsrc, tsess, nonce, str(exp)])
     expected = hmac.new(key, body.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, sig):
@@ -308,9 +316,23 @@ def resolve_detail(
     return asserted, "valid single-use provenance token"
 
 
+#: Explicit opt-in for local development only: honour self-asserted sources
+#: when no harness secret exists, and allow a keyless HTTP gateway. Without
+#: it, a missing secret means every claim resolves UNTRUSTED (fail closed).
+INSECURE_DEV_ENV = "AGENTSHIELD_INSECURE_DEV"
+
+
+def insecure_dev_opt_in() -> bool:
+    raw = (os.getenv(INSECURE_DEV_ENV) or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{INSECURE_DEV_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
 def insecure_dev_mode() -> bool:
-    """True when no harness secret is configured (self-asserted source honored)."""
-    return _secret() is None
+    """True only when no harness secret is configured AND the operator opted
+    in with AGENTSHIELD_INSECURE_DEV=1 (self-asserted sources honoured)."""
+    return _secret() is None and insecure_dev_opt_in()
 
 
 def resolve(

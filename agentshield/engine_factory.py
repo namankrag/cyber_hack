@@ -11,7 +11,10 @@ operator override for demo theater, never a silent bypass.
 """
 from __future__ import annotations
 
+import json
+import logging
 import os
+import sys
 from pathlib import Path
 
 from .audit import AuditLog
@@ -23,6 +26,18 @@ from .policy import PolicyEngine
 from .policy.integrity import verify_policy_bytes
 from .policy.loader import load_policy_text
 from .policy.manifest import ToolManifest
+
+
+_log = logging.getLogger(__name__)
+
+
+class AuditWriteError(RuntimeError):
+    """The verdict could not be persisted. Carries the (unexecuted) result;
+    callers must fail closed (the gateway answers 503 deny)."""
+
+    def __init__(self, result: EnforcementResult, cause: Exception) -> None:
+        self.result = result
+        super().__init__(f"audit write failed: {cause}")
 
 
 class AgentShield:
@@ -87,7 +102,20 @@ class AgentShield:
             session.record_ingest(result)
         return result
 
-    def check(self, call: ToolCall, session=None) -> EnforcementResult:
+    @property
+    def approvals(self):
+        """The approval queue over this runtime's audit log, using the
+        configured AGENTSHIELD_APPROVAL_BACKEND store (built once)."""
+        from .approval.queue import ApprovalQueue, approval_store_from_env
+
+        queue = getattr(self, "_approvals", None)
+        if queue is None or queue.audit is not self.audit:
+            queue = ApprovalQueue(self.audit,
+                                  store=approval_store_from_env(self.audit))
+            self._approvals = queue
+        return queue
+
+    def check(self, call: ToolCall, session=None, approvals=None) -> EnforcementResult:
         result = self.engine.evaluate(call, session=session)
         if not self.enforce:
             result = EnforcementResult(
@@ -102,7 +130,42 @@ class AgentShield:
                 matched_policy=result.matched_policy,
                 fail_closed=False,
             )
-        self.audit.record(result)
+        if self.enforce and result.decision is Decision.REQUIRE_APPROVAL:
+            result = self._apply_human_approval(call, result, approvals)
+        try:
+            self.audit.record(result)
+        except Exception as exc:
+            # Never lose the attempt (M25): emit it on stderr, then fail closed.
+            sys.stderr.write("AGENTSHIELD_AUDIT_FALLBACK " + json.dumps({
+                "call_id": call.id, "tool": call.tool_name,
+                "decision": result.decision.value, "error": str(exc)}) + "\n")
+            raise AuditWriteError(result, exc) from exc
         if session is not None:
             session.record_tool(call, result.decision.value)
         return result
+
+    def _apply_human_approval(self, call: ToolCall, result: EnforcementResult,
+                              approvals=None) -> EnforcementResult:
+        """A held call runs once a human approved these exact arguments (C14).
+
+        Approval-store failure fails closed: the call stays held, and the
+        failure is logged so a wiring error can never fail silently.
+        """
+        try:
+            approved = (approvals or self.approvals).consume_matching(call)
+        except Exception:
+            _log.exception("approval lookup failed for %s; call stays held",
+                           call.tool_name)
+            return result
+        if not approved:
+            return result
+        return EnforcementResult(
+            call=result.call,
+            decision=Decision.ALLOW,
+            reasons=[PolicyReason(
+                rule="human_approval", decision=Decision.ALLOW,
+                detail="A human approved these exact arguments (single use).")],
+            detections=result.detections,
+            matched_policy=result.matched_policy,
+            fail_closed=False,
+        )

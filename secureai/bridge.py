@@ -35,6 +35,25 @@ TOOL_SOURCES: dict[str, str] = {
     "transfer_funds": "patchproof/vulnbank/app.py",
 }
 
+# Which planted weakness classes each tool's code path actually reaches
+# (M61): a runtime block on a tool opens only the findings in that tool's
+# path, not the whole file. Decoys of the same class stay in scope so the
+# proof step can reject them.
+TOOL_RULES: dict[str, set[str]] = {
+    "read_customer_db": {"sqli", "idor", "pathtrav"},
+    "send_email": {"xss"},
+    "transfer_funds": {"idor", "cmdi"},
+}
+
+
+def _for_tool(tool_name: str, rule_id: str) -> bool:
+    rules = TOOL_RULES.get(tool_name)
+    return rules is None or rule_id.removesuffix("-decoy") in rules
+
+
+def unknown_tools(names: list[str]) -> list[str]:
+    return [n for n in names if n not in TOOL_SOURCES]
+
 
 def _resolve(path: str) -> Path:
     p = Path(path)
@@ -84,14 +103,17 @@ def harden_tools(tool_names: list[str], engine: str = "auto",
     return events, results
 
 
-def on_runtime_block(tool_name: str, engine: str = "ast") -> list[SecurityEvent]:
+def on_runtime_block(tool_name: str, engine: str = "ast",
+                     use_ai: bool = False) -> list[SecurityEvent]:
     """Runtime -> code loop: a block on `tool_name` triggers a code scan of its
     implementation. Returns CODE events, each linked back to the runtime tool.
     """
     src = TOOL_SOURCES.get(tool_name)
     if not src:
         return []
-    _res, events = harden_target(src, engine=engine)
+    res, _events = harden_target(src, engine=engine, use_ai=use_ai)
+    events = [from_issue(i) for i in res.issues
+              if _for_tool(tool_name, i.finding.rule_id)]
     for e in events:
         e.links.append(tool_name)   # trace: this code finding came from a runtime block
     return events
@@ -113,6 +135,8 @@ def scan_on_runtime_block(tool_name: str, engine: str = "ast",
     target = Path(source_override) if source_override is not None else _resolve(registered)
     events = []
     for finding in scan(target, engine=engine):
+        if not _for_tool(tool_name, finding.rule_id):
+            continue
         events.append(SecurityEvent(
             layer=Layer.CODE,
             status=Status.UNCONFIRMED,

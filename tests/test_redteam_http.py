@@ -5,6 +5,8 @@ tool_name/arguments/source/context are ignored, scenario_id is required,
 runtimes are built once, and the global enforcement switch never moves.
 """
 import importlib
+
+from conftest import dev_headers
 import os
 
 from fastapi.testclient import TestClient
@@ -20,8 +22,9 @@ def _client(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTSHIELD_REDTEAM_AUDIT_PATH",
                        os.path.join(str(tmp_path), "redteam.jsonl"))
     import agentshield.gateway.app as appmod
+    _hdrs = dev_headers(monkeypatch)
     importlib.reload(appmod)
-    return TestClient(appmod.app)
+    return TestClient(appmod.app, headers=_hdrs)
 
 
 KEY = {"X-API-Key": "t"}

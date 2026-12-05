@@ -65,6 +65,9 @@ def _runtime_attack_checks(iteration: int) -> list[dict]:
     from agentshield.engine_factory import AgentShield
     from agentshield.models import ToolCall, TrustLevel
 
+    import agentshield.config as _config_module
+
+    _config_module._load_dotenv()  # same .env handling as the gateway (M22)
     with tempfile.TemporaryDirectory(prefix="secureai-loop-audit-") as audit_dir:
         shield = AgentShield(Config(
             detectors=["heuristic"],

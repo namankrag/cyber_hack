@@ -4,6 +4,8 @@ All three run fixed server-side scenarios (the body cannot steer them) and
 report honestly when they cannot run (dev mode, missing report file).
 """
 import importlib
+
+from conftest import dev_headers
 import os
 
 from fastapi.testclient import TestClient
@@ -20,8 +22,9 @@ def _client(tmp_path, monkeypatch, harness_secret=None):
     if harness_secret:
         monkeypatch.setenv("AGENTSHIELD_HARNESS_SECRET", harness_secret)
     import agentshield.gateway.app as appmod
+    _hdrs = dev_headers(monkeypatch)
     importlib.reload(appmod)
-    return TestClient(appmod.app)
+    return TestClient(appmod.app, headers=_hdrs)
 
 
 def _outcomes(body):

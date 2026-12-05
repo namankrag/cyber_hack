@@ -1,5 +1,7 @@
 """Dashboard (PS-01 item 1) regression tests — served page + approval endpoints."""
 import importlib
+
+from conftest import dev_headers
 import os
 
 from fastapi.testclient import TestClient
@@ -17,8 +19,9 @@ def _client(tmp_path, monkeypatch, api_key=None):
     monkeypatch.setenv("AGENTSHIELD_AUDIT_PATH",
                        os.path.join(str(tmp_path), "audit.jsonl"))
     import agentshield.gateway.app as appmod
+    _hdrs = dev_headers(monkeypatch)
     importlib.reload(appmod)
-    return TestClient(appmod.app)
+    return TestClient(appmod.app, headers=_hdrs)
 
 
 def _hold_via_http(c):

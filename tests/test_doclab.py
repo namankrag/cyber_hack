@@ -6,6 +6,8 @@ larger body budget applies to this one route only.
 """
 import base64
 import importlib
+
+from conftest import dev_headers
 import importlib.util
 import os
 from pathlib import Path
@@ -23,12 +25,13 @@ def _client(tmp_path, monkeypatch, stub_ps2=True):
     monkeypatch.setenv("AGENTSHIELD_API_KEY", "t")
     monkeypatch.setenv("AGENTSHIELD_AUDIT_PATH", os.path.join(str(tmp_path), "audit.jsonl"))
     import agentshield.gateway.app as appmod
+    _hdrs = dev_headers(monkeypatch)
     importlib.reload(appmod)
     if stub_ps2:
         from agentshield.gateway import doclab
         monkeypatch.setattr(doclab, "_pipeline_view",
                             lambda source: {"target": source, "issues": [], "cached": True})
-    return TestClient(appmod.app)
+    return TestClient(appmod.app, headers=_hdrs)
 
 
 def _pdf(visible, hidden):

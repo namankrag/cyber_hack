@@ -88,4 +88,6 @@ exploit-confirmed and gate-verified fixes. The bridge links a runtime block to t
 </body></html>"""
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(doc, encoding="utf-8")
+    from patchproof.redact import redact_text  # M18
+
+    destination.write_text(redact_text(doc), encoding="utf-8")
