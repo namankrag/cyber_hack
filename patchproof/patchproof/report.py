@@ -74,6 +74,8 @@ def to_dict(result: PipelineResult) -> dict:
         })
     return {
         "target": result.target,
+        "engine": result.engine,
+        "engine_warnings": list(result.engine_warnings),
         "summary": {"confirmed": result.confirmed, "fixed": result.fixed,
                     "total_findings": len(result.issues),
                     # Noise funnel: raw alerts N -> confirmed M -> fixed K,
@@ -309,6 +311,7 @@ def to_sarif(result: PipelineResult) -> dict:
                 "patchproof": {
                     "target": result.target,
                     "engine": result.engine,
+                    "engine_warnings": list(result.engine_warnings),
                     "raw_alerts": result.raw_alerts,
                     "confirmed": result.confirmed,
                     "fixed": result.fixed,

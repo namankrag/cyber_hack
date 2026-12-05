@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import sys
 import time
+from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
@@ -161,7 +163,37 @@ def _run_eval(args, tuned: bool = False) -> int:
     return 0 if report["grading"]["passed"] else 1
 
 
+def _show_cached_eval(out_dir: str) -> int:
+    """M54 demo mode: show the LAST saved scorecard, labelled with its age.
+
+    Instant, and never presented as a fresh run; exits 1 when there is none
+    or its gates failed, so a script cannot mistake it for a pass.
+    """
+    import datetime as dt
+    path = Path(out_dir) / "scorecard.json"
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        generated = dt.datetime.fromisoformat(report["generated_at"])
+        gates = report["grading"]["gates"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        console.print(f"[red]No usable cached scorecard at {path} ({type(exc).__name__}). "
+                      "Run `secureai eval --once` first.[/]")
+        return 1
+    age = dt.datetime.now(dt.timezone.utc) - generated
+    console.print(f"[yellow]CACHED result from {generated:%Y-%m-%d %H:%M} UTC "
+                  f"({age.days} days old), not a fresh run.[/] Re-run: secureai eval --once")
+    for name, gate in gates.items():
+        mark = "[green]PASS[/]" if gate["passed"] else "[red]FAIL[/]"
+        console.print(f"  {mark} {name}: {gate['actual']} (target {gate['target']})")
+    passed = sum(1 for gate in gates.values() if gate["passed"])
+    ok = report["grading"]["passed"]
+    console.print(f"{'PASSED' if ok else 'FAILED'} | {passed}/{len(gates)} gates (cached)")
+    return 0 if ok else 1
+
+
 def _cmd_eval(args) -> int:
+    if args.mode == "cached":
+        return _show_cached_eval(args.out_dir)
     return _run_eval(args, tuned=args.mode == "tune")
 
 
@@ -218,6 +250,8 @@ def main(argv=None) -> int:
     pe = sub.add_parser("eval", help="score the labeled synthetic evaluation set")
     pe.add_argument("--once", dest="mode", action="store_const", const="once")
     pe.add_argument("--tune", dest="mode", action="store_const", const="tune")
+    pe.add_argument("--cached", dest="mode", action="store_const", const="cached",
+                    help="instant: print the last saved scorecard with its age (demo mode)")
     pe.set_defaults(func=_cmd_eval, mode="once")
     pe.add_argument("--max-iters", type=int, default=8)
     pe.add_argument("--threshold", type=float, default=0.5)

@@ -177,3 +177,18 @@ def test_target_file_unchanged_after_pipeline():
 def test_cli_run_returns_zero_when_all_fixed():
     from patchproof.cli import main
     assert main(["run", TARGET, "--engine", "ast"]) == 0
+
+
+def test_auto_without_semgrep_warns_and_records_it_in_reports(monkeypatch):
+    """M56: 'auto' without Semgrep must never pass silently as both engines."""
+    from patchproof.pipeline import PipelineResult
+    from patchproof.report import to_dict, to_sarif
+
+    monkeypatch.setattr(semgrep_adapter, "available", lambda: False)
+    scan(TARGET, engine="auto")
+    assert any("Semgrep is not installed" in w for w in scanner.LAST_SCAN_WARNINGS)
+    result = PipelineResult(target=TARGET, engine="ast",
+                            engine_warnings=list(scanner.LAST_SCAN_WARNINGS))
+    assert to_dict(result)["engine_warnings"] == result.engine_warnings
+    props = to_sarif(result)["runs"][0]["properties"]["patchproof"]
+    assert props["engine_warnings"] == result.engine_warnings

@@ -46,6 +46,8 @@ def _cmd_run(args) -> int:
 
     console.print(f"[bold]PatchProof[/] — engine: [cyan]{result.engine}[/]   "
                   f"AI patching: [cyan]{'on' if result.ai_enabled else 'off'}[/]\n")
+    for warning in result.engine_warnings:
+        console.print(f"[yellow]WARNING: {warning}[/]")
     t = Table(header_style="bold")
     for col in ("CWE", "Rule", "Confirmed", "Verdict", "Patch"):
         t.add_column(col)
@@ -126,6 +128,8 @@ def _cmd_sarif(args) -> int:
         write_html(result, args.report)
         write_json(result, args.report.rsplit(".", 1)[0] + ".json")
 
+    for warning in result.engine_warnings:
+        console.print(f"[yellow]WARNING: {warning}[/]")
     gate_ok = gate_passes(result, args.allow_empty)
     color = "green" if gate_ok else "red"
     console.print(f"[bold]PatchProof SARIF[/] - {result.confirmed} confirmed, "

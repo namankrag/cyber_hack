@@ -10,6 +10,7 @@ from .manifest import fixture_id_for_path
 from .models import Finding, VerificationResult
 from .patches import patch_for
 from .sandbox import assert_bundled_fixture_target, run_fixture_jobs
+from . import scanner as _scanner
 from .scanner import scan
 from .verifier import verify_patch, verify_source
 
@@ -35,6 +36,9 @@ class PipelineResult:
     engine: str = "ast"
     ai_enabled: bool = False
     issues: list[IssueReport] = field(default_factory=list)
+    #: Engine degradation (e.g. "auto" without Semgrep), recorded in every
+    #: report so AST-only never passes as both engines (M56).
+    engine_warnings: list[str] = field(default_factory=list)
 
     @property
     def raw_alerts(self) -> int:
@@ -91,7 +95,8 @@ def run_pipeline(target_file: str | Path, engine: str = "auto",
         resolved_engine = "both" if semgrep_adapter.available() else "ast"
 
     result = PipelineResult(target=str(target_file), engine=resolved_engine,
-                            ai_enabled=ai_on)
+                            ai_enabled=ai_on,
+                            engine_warnings=list(_scanner.LAST_SCAN_WARNINGS))
 
     # Only findings with a registered CWE template can be proven; anything
     # else is reported with its scanner evidence and no patch attempt.
