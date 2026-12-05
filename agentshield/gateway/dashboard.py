@@ -7,9 +7,12 @@ written to this file, baked into responses, or logged.
 """
 from __future__ import annotations
 
+import logging as _logging
 import json as _json
 import os as _os
 from pathlib import Path as _Path
+
+_log = _logging.getLogger(__name__)
 
 # The 4 PS1 scenarios (synthetic data only), fired by the page through the
 # real enforcement path (POST /v1/check). Single source of truth: the page
@@ -60,12 +63,18 @@ def latest_bench_results() -> dict | None:
         files = sorted(bench_dir().glob("results_*.json"))
     except OSError:
         return None
-    if not files:
-        return None
-    try:
-        return _json.loads(files[-1].read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    # M85: newest VALID run; a malformed newer file is logged and skipped.
+    for path in reversed(files):
+        try:
+            data = _json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            _log.warning("skipping malformed benchmark file %s: %s", path, exc)
+            continue
+        if isinstance(data, dict) and isinstance(data.get("summary"), dict):
+            data["source_file"] = path.name
+            return data
+        _log.warning("skipping benchmark file %s: no summary object", path)
+    return None
 
 _PAGE_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">

@@ -39,7 +39,7 @@ from pydantic import BaseModel, Field
 
 from . import MAX_BODY_BYTES
 from . import evidence as evidence_module
-from . import doclab, insights, mcp_demo, policy_admin, redteam, trust_demo
+from . import doclab, insights, jobs, mcp_demo, policy_admin, redteam, trust_demo
 from .dashboard import PAGE as _DASHBOARD_PAGE
 from ..engine_factory import AgentShield
 from ..audit.log import redact_and_truncate
@@ -616,6 +616,30 @@ def evidence(limit: int = Query(default=20, ge=1, le=500)) -> dict:
             "provenance_dev_mode": insecure_dev_mode(),
             "manifest_enforced": shield.manifest_enforced,
             "entries": shield.audit.tail(limit)}
+
+
+@app.post("/v1/admin/rerun/{kind}", dependencies=[Depends(require_api_admin)])
+def rerun_start(kind: str, x_api_key: str | None = Header(default=None)) -> dict:
+    """Re-run the benchmark or the SecureAI eval in the background (M73)."""
+    try:
+        job = jobs.start(shield.audit.path.parent, kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    shield.audit.append_raw({
+        "ts": time.time(), "call_id": f"admin_{secrets.token_hex(6)}",
+        "tool": "admin", "event": "config_change",
+        "approval_of": "admin-action-no-hold", "decision": "config_change",
+        "arguments": {"action": "rerun", "kind": kind}, "source": "admin",
+        "fail_closed": False, "reasons": [], "detections": [],
+        "metadata": {"approver": _actor(x_api_key)}})
+    return job
+
+
+@app.get("/v1/rerun/{kind}", dependencies=[Depends(require_api_key)])
+def rerun_status(kind: str) -> dict:
+    if kind not in jobs.COMMANDS:
+        raise HTTPException(status_code=404, detail="unknown re-run kind")
+    return jobs.status(shield.audit.path.parent, kind)
 
 
 @app.get("/v1/bench/latest", dependencies=[Depends(require_api_key)])

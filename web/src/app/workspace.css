@@ -5986,3 +5986,11 @@ a.ws-list-row:hover {
 .ws-policy-history li .ws-btn {
   margin-left: auto;
 }
+
+/* M73: admin re-run row on the evidence panels */
+.ws-proof-rerun {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}

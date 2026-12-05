@@ -1,8 +1,11 @@
 "use client";
 
-import { CheckCircle2, FlaskConical, RefreshCcw, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FlaskConical, RefreshCcw, XCircle } from "lucide-react";
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { apiPost } from "@/lib/api/client";
+import { toApiFailure } from "@/lib/api/errors";
+import { useSession } from "@/components/workspace/session-context";
 import { formatNumber } from "@/lib/api/format";
 import type {
   BenchLatestResponse,
@@ -13,6 +16,7 @@ import type {
 import { useLiveData } from "@/lib/hooks/use-live-data";
 import { cn } from "@/lib/utils";
 import {
+  Banner,
   Card,
   CardBody,
   CardHead,
@@ -45,6 +49,78 @@ function runDate(value: string | null | undefined): string {
 function humanize(id: string): string {
   const text = id.replace(/_/g, " ");
   return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/* -------------------------------------------------- freshness + re-run (M73) */
+const STALE_AFTER_DAYS = 7;
+
+interface RerunStatus {
+  kind: string;
+  state: "idle" | "running" | "done" | "failed" | "lost";
+  started_at?: number;
+  finished_at?: number;
+  exit_code?: number;
+  output_tail?: string;
+}
+
+function AgeWarning({ when, what }: { when: Date | null; what: string }) {
+  const [now] = useState(() => Date.now());
+  if (!when || Number.isNaN(when.getTime())) return null;
+  const days = Math.floor((now - when.getTime()) / 86_400_000);
+  if (days < STALE_AFTER_DAYS) return null;
+  return (
+    <Banner tone="warn" icon={AlertTriangle}>
+      This {what} is from {when.toLocaleDateString(undefined, { dateStyle: "medium" })} ({days} days old):
+      a saved file, not a live run. An admin can re-run it below.
+    </Banner>
+  );
+}
+
+function RerunControl({ kind, label, onDone }: { kind: "bench" | "eval"; label: string; onDone: () => unknown }) {
+  const { requireAdmin, noteUnauthorized } = useSession();
+  const [started, setStarted] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const job = useLiveData<RerunStatus>(`/v1/rerun/${kind}`, { intervalMs: started ? 3000 : 60_000 });
+  const status = job.data;
+  const running = status?.state === "running";
+  const finishedAt = status?.finished_at;
+
+  // Refresh the panel once when a run this page started has finished.
+  useEffect(() => {
+    if (started && finishedAt) onDone();
+  }, [started, finishedAt, onDone]);
+
+  const start = () =>
+    requireAdmin(async () => {
+      setError(null);
+      try {
+        await apiPost<RerunStatus>(`/v1/admin/rerun/${kind}`, {});
+        setStarted(true);
+        await job.refresh();
+      } catch (err) {
+        if (!noteUnauthorized(err)) setError(toApiFailure(err).message);
+      }
+    });
+
+  return (
+    <div className="ws-proof-rerun">
+      <button type="button" className="ws-btn is-sm" onClick={start} disabled={running}>
+        <RefreshCcw className={cn("h-3.5 w-3.5", running && "animate-spin")} /> {running ? "Running…" : label}
+      </button>
+      {running && status?.started_at ? (
+        <span className="ws-hint">Started {new Date(status.started_at * 1000).toLocaleTimeString()}; this takes a few minutes.</span>
+      ) : null}
+      {status?.state === "failed" || status?.state === "lost" ? (
+        <span className="ws-proof-miss">
+          Last re-run {status.state === "lost" ? "was interrupted" : `failed (exit ${status.exit_code})`}.
+        </span>
+      ) : null}
+      {status?.state === "done" && finishedAt ? (
+        <span className="ws-hint">Last re-run finished {new Date(finishedAt * 1000).toLocaleString()}.</span>
+      ) : null}
+      {error ? <span className="ws-proof-miss">{error}</span> : null}
+    </div>
+  );
 }
 
 /* ------------------------------------------------------------------ bench */
@@ -227,9 +303,11 @@ export function BenchmarkPanel({ compact = false }: { compact?: boolean }) {
           />
         ) : (
           <div className="ws-stack">
+            <AgeWarning when={parseCompactUtc(run.generated_at_utc) ?? new Date(run.generated_at_utc)} what="benchmark run" />
             <BenchHeadline run={run} />
             {compact ? null : (
               <>
+                <RerunControl kind="bench" label="Re-run benchmark" onDone={bench.refresh} />
                 <BenchOutcomeSplit run={run} />
                 <BenchCases run={run} />
               </>
@@ -348,7 +426,13 @@ export function ScorecardPanel({ compact = false }: { compact?: boolean }) {
             description={data && !data.available ? data.reason : "The scorecard could not be loaded."}
           />
         ) : (
-          <ScorecardBody data={data} compact={compact} />
+          <div className="ws-stack">
+            <AgeWarning when={data.generated_at ? new Date(data.generated_at) : null} what="scorecard" />
+            {compact ? null : (
+              <RerunControl kind="eval" label="Re-run SecureAI eval" onDone={card.refresh} />
+            )}
+            <ScorecardBody data={data} compact={compact} />
+          </div>
         )}
       </CardBody>
     </Card>
