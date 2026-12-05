@@ -125,3 +125,17 @@ def test_shared_rate_counter_and_backend_validation(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTSHIELD_STATE_BACKEND", "bogus")
     with pytest.raises(ValueError):
         state_from_env(tmp_path / "a.jsonl")
+
+
+def test_tail_cache_sees_writes_from_another_instance(tmp_path):
+    """M97: tail() is memoized, but an append by another worker/process
+    (a second AuditLog on the same file) must show up on the next call."""
+    from agentshield.audit.log import AuditLog
+    path = tmp_path / "audit.log.jsonl"
+    a, b = AuditLog(path), AuditLog(path)
+    a.append_raw({"event": "one"})
+    first = a.tail(10)
+    first[0]["mutated"] = True  # callers get copies
+    assert "mutated" not in a.tail(10)[0]
+    b.append_raw({"event": "two"})
+    assert [e.get("event") for e in a.tail(10)] == ["one", "two"]

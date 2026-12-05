@@ -286,6 +286,11 @@ class AuditLog(AuditSink):
         self._lock_depth = 0
         self._lock_fh = None
         self._max_bytes = _env_int(AUDIT_MAX_BYTES_ENV, _DEFAULT_AUDIT_MAX_BYTES)
+        # M97: parsed + chain-verified tails, keyed by n, valid while the
+        # file's (inode, size, mtime) is unchanged. Any append (from any
+        # worker or replica) changes the signature, so this is never stale.
+        self._tail_sig: tuple | None = None
+        self._tail_cache: dict[int, list[dict]] = {}
 
     @contextmanager
     def locked(self):
@@ -391,9 +396,25 @@ class AuditLog(AuditSink):
         parsed, and corrupt or chain-breaking lines are returned flagged
         (``integrity``) instead of being silently skipped (M33).
         """
-        if n <= 0 or not self.path.exists():
+        if n <= 0:
             return []
-        return _parse_lines(_read_last_lines(self.path, n), verify=True)
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            return []
+        # stat BEFORE reading: the cached data is at least as new as its key.
+        sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+        with self._lock:
+            if sig != self._tail_sig:
+                self._tail_sig, self._tail_cache = sig, {}
+            cached = self._tail_cache.get(n)
+        if cached is None:
+            cached = _parse_lines(_read_last_lines(self.path, n), verify=True)
+            with self._lock:
+                if self._tail_sig == sig and len(self._tail_cache) < 8:
+                    self._tail_cache[n] = cached
+        # Copies: callers may annotate entries; the cache must stay pristine.
+        return [dict(e) for e in cached]
 
     def tail_page(self, limit: int, offset: int = 0) -> dict:
         """Page backwards through the current file: newest-first offset."""

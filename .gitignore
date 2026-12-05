@@ -18,3 +18,4 @@ audit.log.jsonl.*
 *.state.sqlite
 *.state.sqlite-*
 .semgrep-venv/
+.coverage

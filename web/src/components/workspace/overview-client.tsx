@@ -13,7 +13,7 @@ import type {
   ThreatsResponse,
 } from "@/lib/api/types";
 import { useLiveData } from "@/lib/hooks/use-live-data";
-import { Banner, ErrorState, StaleBanner } from "@/components/workspace/ui";
+import { Banner, ErrorState, LoadingState, StaleBanner } from "@/components/workspace/ui";
 import { timeWindowLabels, useTimeWindow } from "@/components/workspace/time-window";
 import { ActiveSessionsCard } from "./overview/ActiveSessionsCard";
 import { DecisionVolumeCard } from "./overview/DecisionVolumeCard";
@@ -74,6 +74,9 @@ export function OverviewClient() {
   };
 
   const pending = approvals.data?.summary.pending ?? metrics.data?.totals.pending_approvals ?? 0;
+  // M74: one loading state until the core feeds have answered (data or
+  // failure), instead of cards each guessing "unreachable" / "0" meanwhile.
+  const firstLoad = health.isLoading || metrics.isLoading;
 
   const updatedAt = Math.max(
     health.lastUpdated ?? 0,
@@ -108,42 +111,48 @@ export function OverviewClient() {
         />
       ) : null}
 
-      <KpiRow metrics={metrics} windowLabel={timeWindowLabels[windowKey]} pending={pending} />
+      {firstLoad ? (
+        <LoadingState rows={6} label="Loading the overview from the gateway" />
+      ) : gatewayDown ? null : (
+        <>
+          <KpiRow metrics={metrics} windowLabel={timeWindowLabels[windowKey]} pending={pending} />
 
-      <div className="ws-grid ws-grid-main">
-        <DecisionVolumeCard metrics={metrics} windowLabel={timeWindowLabels[windowKey]} />
-        <EnforcementStatusCard
-          enforce={enforce}
-          health={health}
-          ready={ready}
-          policy={policy}
-          totals={metrics.data?.totals ?? null}
-          windowLabel={timeWindowLabels[windowKey]}
-          onToggleApplied={() => {
-            void Promise.all([metrics.refresh(), audit.refresh()]);
-          }}
-        />
-      </div>
+          <div className="ws-grid ws-grid-main">
+            <DecisionVolumeCard metrics={metrics} windowLabel={timeWindowLabels[windowKey]} />
+            <EnforcementStatusCard
+              enforce={enforce}
+              health={health}
+              ready={ready}
+              policy={policy}
+              totals={metrics.data?.totals ?? null}
+              windowLabel={timeWindowLabels[windowKey]}
+              onToggleApplied={() => {
+                void Promise.all([metrics.refresh(), audit.refresh()]);
+              }}
+            />
+          </div>
 
-      <div className="ws-grid ws-grid-main-wide">
-        <RecentAuditEvents audit={audit} />
-        <ThreatOverview threats={threats} />
-      </div>
+          <div className="ws-grid ws-grid-main-wide">
+            <RecentAuditEvents audit={audit} />
+            <ThreatOverview threats={threats} />
+          </div>
 
-      <div className="ws-grid ws-grid-3">
-        <PendingApprovals approvals={approvals} />
-        <TopToolsCard metrics={metrics} />
-        <ActiveSessionsCard agents={agents} />
-      </div>
+          <div className="ws-grid ws-grid-3">
+            <PendingApprovals approvals={approvals} />
+            <TopToolsCard metrics={metrics} />
+            <ActiveSessionsCard agents={agents} />
+          </div>
 
-      <div className="ws-grid ws-grid-2">
-        <InsightsRow metrics={metrics} />
-      </div>
+          <div className="ws-grid ws-grid-2">
+            <InsightsRow metrics={metrics} />
+          </div>
 
-      <div className="ws-grid ws-grid-2">
-        <BenchmarkPanel compact />
-        <ScorecardPanel compact />
-      </div>
+          <div className="ws-grid ws-grid-2">
+            <BenchmarkPanel compact />
+            <ScorecardPanel compact />
+          </div>
+        </>
+      )}
 
       <Banner tone="purple" icon={ShieldCheck}>
         <strong>Live vs historical.</strong> This page polls the gateway every 15
